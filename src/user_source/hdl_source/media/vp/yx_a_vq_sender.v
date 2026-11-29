@@ -115,11 +115,14 @@ module yx_a_vq_sender #(
     //   B 的真实节奏（死窗期间 B 不消费 → credit 不回来 → A 自动停发）。
     parameter          USE_CREDIT = 0,
     parameter integer CR_TIMEOUT_CYC = 625000,   // 5 ms 无 credit → 停发（125M）
-    // credit 窗口 = B FIFO 深度 − 安全余量。余量 2048 实测仍会 drop=1：
-    //   A 在"收到 room=1437"到"B 真正只剩 362"之间可再发 ~1437 B，而往返
-    //   （RX 快照 64 拍 + TX 上报 32 µs + 解析）在 12.5 MB/s 下约 500 B，
-    //   加上 B 死窗期间 room 继续下滑 → 余量不够。取 4096（1/4 FIFO）。
-    parameter [15:0]  CREDIT_WIN   = 16'd12288,  // = 16384 − 4096 安全余量
+    // credit 窗口 = B FIFO 深度 − 安全余量。余量必须覆盖三项，实测 2048 / 4096 都不够：
+    //   ① 往返延迟：RX 快照(64拍) + TX 上报(32µs) + 解析 ≈ 4000 clk125，
+    //      12.5 MB/s 下 ≈ 4000 B；
+    //   ② 分片量化：A 以 1472 B 为单位发射，最坏多算 1 个分片 = 1472 B；
+    //   ③ **cr_update 清零 launched_cnt 时，A 已发出但尚未到达 B 的分片被
+    //      "忘记"** → credit 虚高 1~2 个分片（实测 drop=1 的真因）。
+    //   合计 ≈ 7000 B，取 8192（半 FIFO）留足冗余；可用窗口仍有 8 KB。
+    parameter [15:0]  CREDIT_WIN   = 16'd8192,   // = 16384 − 8192 安全余量
     // credit 模式下的字节节拍（不是耗流控，只是防止线速灌爆——两次 credit 上报
     // 之间 A 的发射量必须 ≪ 窗口余量）。12.5 MB/s = 1 字节/10 clk125。
     parameter integer CR_PACE_DIV  = 10,
@@ -475,7 +478,11 @@ module yx_a_vq_sender #(
                 // ★ room 可能 > CREDIT_WIN（B FIFO 空 → room=16384 > 14336），
                 //   此时 B 的占用 < margin，占用基座取 0（不透支窗口）
                 win_used_base<= (cr_room >= CREDIT_WIN) ? 16'd0 : (CREDIT_WIN - cr_room);
-                launched_cnt <= 16'd0;                  // 清零发射计数（自校准）
+                // ★ 不能清零：A 刚发出、尚未到达 B 的分片必须计入在途，
+                //   否则 credit 虚高 1 个分片（实测 drop=1 的真因）。
+                //   保守假设 1 个分片（1472 B）在途。余量（8192）再覆盖
+                //   往返延迟与其余量化误差。
+                launched_cnt <= 16'd1472;               // 在途：至少 1 个分片
                 cr_idle_cnt  <= 20'd0;
             end else if (USE_CREDIT && (cr_idle_cnt != CR_TIMEOUT_CYC[19:0]))
                 cr_idle_cnt <= cr_idle_cnt + 20'd1;

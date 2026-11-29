@@ -269,7 +269,7 @@ module yx_b_eth_rx #(
         .wr_en    (desc_wr),
         .wr_data  (desc_din),
         .wr_full  (desc_full),
-        .wr_occ   (),
+        .wr_occ   (desc_occ),
         .rd_rst   (rd_rst),
         .rd_clk   (clk100),
         .rd_en    (desc_pop),
