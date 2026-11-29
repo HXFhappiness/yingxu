@@ -229,7 +229,7 @@ CNT: frames=5 bands=900 scan_errs=0 ax_errs=0 stall2=2,094,718/9,264,107 (22%)
 | `bboard_key` | PASS（`stall2=36%`，与 P7-a 基线逐项一致） |
 | `bboard_sys` | PASS |
 | `sdctrl_sanity` | PASS |
-| `p6_e2e` | PASS（开环 USE_CREDIT=0 路径不受影响） |
+| `p6_e2e` | **PASS**（`GATE-ETH ok=206/206`、`drop=0`、`bytes=297989`；开环 USE_CREDIT=0 路径不受影响，与 P7-a 逐项一致） |
 
 ### 8.2 TD route（`out/p5td/p5_pr2.tcl`，双 bit 预检无 bit）
 | 指标 | P7-a | P7-b |
