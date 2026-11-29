@@ -106,6 +106,23 @@ module yx_a_vq_sender #(
     parameter integer T_KEY_CYC   =  7200000,  // KEY 帧体摊在这么多 clk125 内（57.6ms）
     parameter integer T_DELTA_CYC =  1640000,  // DELTA 帧体摊在这么多 clk125 内（13.1ms）
     parameter integer PRO_CYC     =  1000000,  // 码本摊在这么多 clk125 内（8ms）
+    // ---- P7-b：credit 驱动模式 ----
+    //   1 = 发送决策由 B 回传的 room 驱动（credit ≥ 下一片 + 2,960 余量才发；
+    //       无 credit 超 5ms → 停发 + sticky 标志），Bresenham 窗口停用；
+    //   0 = P6/P7-a 的开环帧锁存节流（p6_e2e 沿用，行为不变）。
+    //   credit 模式下仍保留：YXV2 帧解析、1472B 分片、帧边界冲残余片
+    //   （帧锁存语义）；"按帧类型分周期"被 credit 取代——credit 自动逼近
+    //   B 的真实节奏（死窗期间 B 不消费 → credit 不回来 → A 自动停发）。
+    parameter          USE_CREDIT = 0,
+    parameter integer CR_TIMEOUT_CYC = 625000,   // 5 ms 无 credit → 停发（125M）
+    // credit 窗口 = B FIFO 深度 − 安全余量。余量 2048 实测仍会 drop=1：
+    //   A 在"收到 room=1437"到"B 真正只剩 362"之间可再发 ~1437 B，而往返
+    //   （RX 快照 64 拍 + TX 上报 32 µs + 解析）在 12.5 MB/s 下约 500 B，
+    //   加上 B 死窗期间 room 继续下滑 → 余量不够。取 4096（1/4 FIFO）。
+    parameter [15:0]  CREDIT_WIN   = 16'd12288,  // = 16384 − 4096 安全余量
+    // credit 模式下的字节节拍（不是耗流控，只是防止线速灌爆——两次 credit 上报
+    // 之间 A 的发射量必须 ≪ 窗口余量）。12.5 MB/s = 1 字节/10 clk125。
+    parameter integer CR_PACE_DIV  = 10,
     // ---- 分片 payload 上限 ----
     parameter [15:0]  FRAG_LEN = 16'd1472,
     // ---- 源空闲多少拍后把残余分片发出（流被截断时的兜底）----
@@ -125,7 +142,15 @@ module yx_a_vq_sender #(
     output reg  [31:0] tx_byte_cnt,
     output reg  [15:0] tx_pkt_cnt,
     output reg  [15:0] tx_short_cnt,
-    output reg  [15:0] tx_frame_cnt
+    output reg  [15:0] tx_frame_cnt,
+
+    // ---- P7-b credit 回传接口（USE_CREDIT=1 时使用）----
+    //   仿真内环回时 credit RX 与发送器同为 gmii_clk（脉冲直连即可）；
+    //   板上 credit RX 在 A 的 RX 域、发送器在 TX 域，跨域 CDC 在
+    //   yx_a_credit_rx 的输出口加两级同步 + 拍对齐（P7-c 收尾项）。
+    input  wire        cr_update,           // 单拍脉冲：新 credit 到
+    input  wire [15:0] cr_room,             // B 侧 room（绝对余量）
+    output reg         cr_timeout_seen      // sticky：无 credit 超 5ms（只慢不丢）
 );
 
     // =========================================================================
@@ -215,7 +240,25 @@ module yx_a_vq_sender #(
     //      不会丢，只是整窗顺延——"宁慢勿超"。
     // =========================================================================
     wire pass_thru = !flush_req && ((ps == PS_FH0) || (ps == PS_FRH));
-    wire win_go    = paced && pace_tick && (win_sent < win_total);
+    // ★ P7-b：credit 模式下用**独立的快速节拍**（CR_PACE_DIV）代替 Bresenham：
+    //   流控由 credit 门控负责，节拍只保证"两次 credit 上报之间的发射量远小于
+    //   窗口余量"（12.5 MB/s × 32 µs = 400 B ≪ 2 KB）。若直接放行到线速，
+    //   32 µs 内可灌 4 KB → 实测 drop。
+    reg  [15:0] cr_pace_cnt;
+    reg         cr_pace_tick;
+    always @(posedge clk125 or posedge rst_p) begin
+        if (rst_p) begin
+            cr_pace_cnt  <= 16'd0;
+            cr_pace_tick <= 1'b0;
+        end else if (cr_pace_cnt >= CR_PACE_DIV-1) begin
+            cr_pace_cnt  <= 16'd0;
+            cr_pace_tick <= 1'b1;
+        end else begin
+            cr_pace_cnt  <= cr_pace_cnt + 16'd1;
+            cr_pace_tick <= 1'b0;
+        end
+    end
+    wire win_go    = paced && (USE_CREDIT ? cr_pace_tick : pace_tick) && (win_sent < win_total);
     wire push_byte = src_valid && frag_room && (pass_thru || win_go);
     assign src_ready = frag_room && (pass_thru || win_go);
 
@@ -365,22 +408,38 @@ module yx_a_vq_sender #(
         end
     end
 
-    // =========================================================================
-    // 6) 分片级发送 FSM
-    //    ★ tx_done 之后必须等包间隔结束才能发下一包：
-    //      eth_udp_tx_gmii 只在 curr_state==IDLE 时接受 tx_en_pulse（其 :462），
-    //      而 tx_done 在 TX_CRC/cnt_crc==3 就置位，之后核还要走 **64 拍包间隔**
-    //      才回 IDLE。若 tx_done 后立刻 pulse，脉冲落在间隔里被**丢弃**，
-    //      FSM 就永远卡在 S_FEED 等 payload_req（p6_e2e 实测：序幕 23 包发完后
-    //      死锁，fcnt=2048、st=2、preq=0）。旧版每包间隔 2.9 万拍没暴露；
-    //      FIFO 满后包背靠背就必然暴露。
-    //      ⇒ 加 S_GAP：tx_done 后等 70 拍（≥ 64 + 余量）再回 S_IDLE。
-    // =========================================================================
+    // ================= TX FSM（S_IDLE..S_GAP + P7-b credit 记账）=================
     localparam [2:0] S_IDLE  = 3'd0,   // 等一个可发的分片
-                     S_START = 3'd1,   // 置 tx_en_pulse（data_length 已稳定）
-                     S_FEED  = 3'd2,   // 按 payload_req 逐字节喂
-                     S_WAIT  = 3'd3,   // 等 tx_done
-                     S_GAP   = 3'd4;   // 包间隔：等核回 IDLE（≥64 拍）
+               S_START = 3'd1,   // 置 tx_en_pulse（data_length 已稳定）
+               S_FEED  = 3'd2,   // 按 payload_req 逐字节喂
+               S_WAIT  = 3'd3,   // 等 tx_done
+               S_GAP   = 3'd4;   // 包间隔：等核回 IDLE（≥64 拍）
+
+    // ---- P7-b credit 记账（全部状态更新在本块内，单驱动）----
+    //   credit_avail   = 最近一次上报的 room（B 的字节 FIFO 剩余）
+    //   outstanding    = 上报之后已发射的字节（未到达 B）
+    //   门控：credit_avail − outstanding ≥ 待发片长 + 2,960（余量 = 一个分片
+    //   1,472 + B 准入余量 1,488——覆盖"上报瞬间恰有分片在途"的记账盲区）
+    //   触发：yx_a_credit_rx 的 cr_update 脉冲（仿真同域直连；板上跨域 CDC
+    //   在 yx_a_credit_rx 输出口加两级同步，P7-c 收尾项）。
+    //   credit 模式下字节流入 frag FIFO 不再走 Bresenham（win_go 直通），
+    //   发送节奏完全由 credit 决定：死窗期间 B 不消费 → credit 不回来 → 停发。
+    // ★ 占用窗口方案（简单且正确）：A 记住 B 上报的 FIFO 占用基座 + 此后
+    //   A 自身发射量；两者之和 = A 对 B 的 FIFO 占用估计（含在途）。门控：
+    //   估计占用 + 待发片 ≤ CREDIT_WIN（= B FIFO 深度 − 安全余量 2048）。
+    //   cr_update 到来时用 B 的实测 room 重算基座并清零发射计数，自校准。
+    reg [15:0] win_used_base;            // cr_update 时 B 的 FIFO 占用（DEPTH-room）
+    reg [15:0] launched_cnt;             // cr_update 后 A 发射的字节数
+    reg [15:0] cr_room_cur;              // 采样到的 room（观测）
+    reg [19:0] cr_idle_cnt;              // 距上次 credit 的拍数
+    wire [15:0] pend_frag    = frag_full ? FRAG_LEN : {4'b0, frag_cnt};
+    wire [15:0] win_margin    = 16'd2048;                 // 安全余量（吸收上报延迟）
+    wire       win_over       = (win_used_base + launched_cnt + pend_frag >
+                                 CREDIT_WIN);
+    wire       cr_timeout    = (cr_idle_cnt >= CR_TIMEOUT_CYC[19:0]);
+    // ★ credit_go：开环模式（USE_CREDIT=0）恒 1（行为与 P6/P7-a 完全一致）；
+    //   credit 模式 = B 的 FIFO 占用估计 + 待发片 ≤ CREDIT_WIN 且未超时。
+    wire       credit_go     = (!USE_CREDIT) || (!cr_timeout && !win_over);
 
     reg  [2:0]  st;
     reg  [7:0]  gap_cnt;
@@ -390,6 +449,7 @@ module yx_a_vq_sender #(
     wire        tx_done;
     wire        payload_req;
 
+    // 喂字节条件：在 S_FEED 且本分片还没喂完且 FIFO 非空且厂商要字节
     wire feed_go  = (st == S_FEED) && (frag_rd < frag_bytes);
     assign frag_pop = payload_req && feed_go && !frag_empty;
     wire [7:0] frag_head = frag_mem[frag_rp];
@@ -401,17 +461,38 @@ module yx_a_vq_sender #(
             tx_en_pulse <= 1'b0;
             frag_bytes  <= 16'd0;
             frag_rd     <= 16'd0;
+            win_used_base<= 16'd0;
+            launched_cnt<= 16'd0;
+            cr_room_cur <= 16'd0;
+            cr_idle_cnt <= 20'd0;
+            cr_timeout_seen <= 1'b0;
         end else begin
             tx_en_pulse <= 1'b0;
+
+            // ---- credit：脉冲触发 + 记账 + 超时 ----
+            if (cr_update) begin
+                cr_room_cur  <= cr_room;
+                // ★ room 可能 > CREDIT_WIN（B FIFO 空 → room=16384 > 14336），
+                //   此时 B 的占用 < margin，占用基座取 0（不透支窗口）
+                win_used_base<= (cr_room >= CREDIT_WIN) ? 16'd0 : (CREDIT_WIN - cr_room);
+                launched_cnt <= 16'd0;                  // 清零发射计数（自校准）
+                cr_idle_cnt  <= 20'd0;
+            end else if (USE_CREDIT && (cr_idle_cnt != CR_TIMEOUT_CYC[19:0]))
+                cr_idle_cnt <= cr_idle_cnt + 20'd1;
+            if (USE_CREDIT && (cr_idle_cnt == CR_TIMEOUT_CYC[19:0]) && (launched_cnt != 16'd0))
+                cr_timeout_seen <= 1'b1;       // sticky：5ms 无 credit 且有数据待发
+
             case (st)
             S_IDLE: begin
-                if (frag_full || (flush_req && !frag_empty) ||
-                    (src_idle_flush && !frag_empty)) begin
+                // 满片优先；否则帧/序幕末尾或源空闲后把残余发出
+                if ((frag_full || (flush_req && !frag_empty) ||
+                    (src_idle_flush && !frag_empty)) && credit_go) begin
                     // ★ 必须 {4'b0, frag_cnt}：frag_cnt 是 12 位，越界位选在
                     //   iverilog 下返回 X 且不告警 → FSM 永久挂死。
-                    frag_bytes <= frag_full ? FRAG_LEN : {4'b0, frag_cnt};
-                    frag_rd    <= 16'd0;
-                    st         <= S_START;
+                    frag_bytes  <= frag_full ? FRAG_LEN : {4'b0, frag_cnt};
+                    frag_rd     <= 16'd0;
+                    launched_cnt <= launched_cnt + pend_frag; // 占用窗口计数
+                    st          <= S_START;
                 end
             end
             S_START: begin

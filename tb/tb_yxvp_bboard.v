@@ -159,7 +159,7 @@ module tb_yxvp_bboard;
 
     wire        eth_sv;
     wire [7:0]  eth_sd;
-    wire [15:0] eth_ok_cnt, eth_drop_cnt, eth_room;
+    wire [15:0] eth_ok_cnt, eth_drop_cnt, eth_room, eth_desc_room;
     wire [31:0] eth_byte_cnt;
 
 `ifdef P6_E2E
@@ -197,6 +197,9 @@ module tb_yxvp_bboard;
         .T_KEY_CYC    (P6_T_KEY_CYC),
         .T_DELTA_CYC  (P6_T_DELTA_CYC),
         .PRO_CYC      (P6_PRO_CYC)
+`ifdef P7_CREDIT
+        ,.USE_CREDIT  (1)                   // ★ P7-b：发送决策由 credit 驱动
+`endif
     ) u_asender (
         .clk125       (gmii_clk),
         .rst_p        (~rst_n),
@@ -210,6 +213,11 @@ module tb_yxvp_bboard;
         .tx_pkt_cnt   (a_tx_pkt),
         .tx_short_cnt (a_tx_short),
         .tx_frame_cnt (a_tx_frame)
+`ifdef P7_CREDIT
+        ,.cr_update       (a_cr_update)
+        ,.cr_room         (a_cr_room)
+        ,.cr_timeout_seen (a_cr_timeout)
+`endif
     );
 
     // GMII 直连：发送器的 txd/txen 即 B 侧 PHY 输入（P6 规格：GMII 直连）
@@ -299,6 +307,7 @@ module tb_yxvp_bboard;
         .pkt_drop_cnt (eth_drop_cnt),
         .byte_cnt     (eth_byte_cnt),
         .fifo_room    (eth_room),
+        .desc_room    (eth_desc_room),
         .rx_clk125    ()
     );
 
@@ -400,6 +409,78 @@ module tb_yxvp_bboard;
 
     reg     eth_tx_done = 1'b0;
     integer e_npkt, e_pi, e_off, e_len;
+
+`ifdef P7_CREDIT
+    // ================= P7-b credit 回传环路（B → A）=================
+    // B 侧：u_ethrx 的 fifo_room（125M RX 域）→ 两相握手 → yx_b_credit_tx
+    //       （TX 125M 域，仿真里与 gmii_clk 同源；板上为 B 自有 PLL）
+    //       → eth_udp_tx_gmii（目的 A/端口 5001）
+    // A 侧：yx_a_credit_rx（收端口 5001 + magic/seq 校验）→ u_asender 的
+    //       credit 接口（USE_CREDIT=1，发送决策由 credit 驱动）
+    // 环回：credit_tx 的 GMII 输出直接接 yx_a_credit_rx 的 GMII 输入
+    //       （仿真内环回；板上为 B 的 RGMII TX → A 的 PHY → A 的 RX）
+    wire        cr_gmii_tx_clk, cr_gmii_txen;
+    wire [7:0]  cr_gmii_txd;
+    wire        cr_gmii_rx_clk = gmii_clk;          // 仿真内环回（板上为 A 的 RX 域）
+    wire [7:0]  cr_gmii_rxd  = cr_gmii_txd;
+    wire        cr_gmii_rxdv = cr_gmii_txen;
+
+    // 窄带用例（+CR_CAP=N）：TB 侧把 B 上报的 room 压到 N（验证 A 正确降速、不丢包）
+    integer     cr_cap = 0;
+    // ★ credit 上报"有效空余" = min(字节 FIFO 空余, 描述符空余 × 1472)。
+    //   只报字节空余会有 drop=1：死窗期间 B 消费者停 → 描述符 FIFO（16 深）攒满
+    //   → 后续包被 start_ok=!desc_full 整包拒收，而字节 FIFO 仍显示有空余。
+    wire [31:0] cr_desc_bytes = {16'd0, u_ethrx.desc_room} * 32'd1472;
+    wire [15:0] cr_room_min = (cr_desc_bytes < {16'd0, u_ethrx.fifo_room})
+                              ? cr_desc_bytes[15:0] : u_ethrx.fifo_room;
+    wire [15:0] cr_room_eff = (cr_cap != 0 && cr_room_min > cr_cap[15:0])
+                              ? cr_cap[15:0] : cr_room_min;
+    initial if (!$value$plusargs("CR_CAP=%d", cr_cap)) cr_cap = 0;
+
+    yx_b_credit_tx #(
+        .DST_MAC  (ETH_SRC_MAC),              // 板 A MAC（数据流 SRC）
+        .DST_IP   (ETH_SRC_IP),               // 板 A IP
+        .DST_PORT (16'd5001),                 // credit 专用端口
+        .SRC_MAC  (ETH_LOCAL_MAC),            // 板 B MAC
+        .SRC_IP   (ETH_LOCAL_IP),             // 板 B IP
+        .SRC_PORT (16'd5001)
+    ) u_credittx (
+        .rx_clk125   (gmii_clk),              // 仿真：u_ethrx 的 RX 125M = gmii_clk
+        .rx_rst_p    (~rst_n),
+        .fifo_room   (cr_room_eff),
+        .tx_clk125   (gmii_clk),              // 仿真：TX 125M 与 RX 同源（板上为 B PLL）
+        .tx_rst_p    (~rst_n),
+        .gmii_tx_clk (cr_gmii_tx_clk),
+        .gmii_txd    (cr_gmii_txd),
+        .gmii_txen   (cr_gmii_txen),
+        .cr_sent_cnt (),
+        .cr_room_last()
+    );
+
+    wire        a_cr_update;
+    wire [15:0] a_cr_room;
+    wire [7:0]  a_cr_seq;
+    wire [15:0] a_cr_pkts, a_cr_magic_errs, a_cr_seq_gaps, a_cr_len_errs;
+    wire        a_cr_timeout;
+
+    yx_a_credit_rx #(
+        .LOCAL_MAC  (ETH_SRC_MAC),            // 板 A MAC（credit 的目的地）
+        .LOCAL_IP   (ETH_SRC_IP),             // 板 A IP
+        .LOCAL_PORT (16'd5001)
+    ) u_creditrx (
+        .gmii_rx_clk   (cr_gmii_rx_clk),
+        .reset_p       (~rst_n),
+        .gmii_rxd      (cr_gmii_rxd),
+        .gmii_rxdv     (cr_gmii_rxdv),
+        .cr_update     (a_cr_update),
+        .cr_room       (a_cr_room),
+        .cr_seq        (a_cr_seq),
+        .cr_pkts       (a_cr_pkts),
+        .cr_magic_errs (a_cr_magic_errs),
+        .cr_seq_gaps   (a_cr_seq_gaps),
+        .cr_len_errs   (a_cr_len_errs)
+    );
+`endif
 
     // 发送进程：等顶层 INIT 完成（LOAD 不落控制器 POR 窗）后按 FIFO room 节流
     //   （+NOSTALL 时**不节流**，按线速灌满，用于测饱和/丢包，见上方声明处注释）
@@ -1399,6 +1480,13 @@ module tb_yxvp_bboard;
                          cp_deliv, cp_disc, cp_stale, cp_loads);
 `endif
 `ifdef P6_E2E
+`ifdef P7_CREDIT
+                $display("POLLCR t=%0d cr_pkts=%0d cr_room=%0d cr_seq=%0d to=%b gaps=%0d mag=%0d len=%0d | tx_sent=%0d tx_room=%0d | a_base=%0d a_laun=%0d",
+                         cyc, a_cr_pkts, a_cr_room, a_cr_seq, a_cr_timeout,
+                         a_cr_seq_gaps, a_cr_magic_errs, a_cr_len_errs,
+                         u_credittx.cr_sent_cnt, u_credittx.cr_room_last,
+                         u_asender.win_used_base, u_asender.launched_cnt);
+`endif
                 $display("POLLETH t=%0d ok=%0d drop=%0d bytes=%0d room=%0d | a: ps=%0d st=%0d pkt=%0d byte=%0d short=%0d frm=%0d win=%0d/%0d sp=%0d clk125=%0d",
                          cyc, eth_ok_cnt, eth_drop_cnt, eth_byte_cnt, eth_room,
                          u_asender.ps, u_asender.st, a_tx_pkt, a_tx_byte,

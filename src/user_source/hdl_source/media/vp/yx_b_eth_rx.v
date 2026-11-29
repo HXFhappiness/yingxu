@@ -69,6 +69,7 @@ module yx_b_eth_rx #(
     output wire [15:0] pkt_drop_cnt,    // 100M 域：坏包/丢字节计数
     output wire [31:0] byte_cnt,        // 100M 域：已转发字节
     output wire [15:0] fifo_room,       // 125M 域：字节 FIFO 空余（发送端节流用）
+    output wire [15:0] desc_room,       // 125M 域：描述符 FIFO 空余（P7-b credit 用）
     output wire        rx_clk125        // 厂商 BUFG 输出（观测）
 );
 
@@ -258,6 +259,7 @@ module yx_b_eth_rx #(
     assign fifo_room = DEPTH[15:0] - {{(16-FIFO_AW-1){1'b0}}, byte_occ};
 
     wire [15:0] desc_d;
+    wire [DESC_AW:0] desc_occ;
     wire        desc_v;
     wire        desc_pop;
 
@@ -286,6 +288,9 @@ module yx_b_eth_rx #(
     reg  [31:0] byte_cnt_r;
 
     assign desc_pop = (st == S_IDLE) && desc_v;
+    // ★ P7-b：描述符空余。A 每包 1472B，描述符耗尽时即使字节 FIFO 有余量
+    //   也会被 start_ok=!desc_full 整包拒收（实测 drop=1 的真因）。
+    assign desc_room = (16'd16 - {{(16-DESC_AW-1){1'b0}}, desc_occ});
 
     // ★ P2b：`rem != 0` 比较已去掉 —— 在 S_SEND/S_DROP 里它**恒为真**
     //   （进态时 rem ≥ 1；递减到 1 的那一拍同时转回 S_IDLE），保留只会把

@@ -386,6 +386,7 @@ module yingxu_vq_board_top #(
         .pkt_drop_cnt (),
         .byte_cnt     (),
         .fifo_room    (),
+        .desc_room    (),
         .rx_clk125    ()
     );
 `endif

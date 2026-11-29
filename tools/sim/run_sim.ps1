@@ -49,7 +49,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'mdio', 'phy_init')]
+    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'mdio', 'phy_init')]
     [string]$Entry
 )
 
@@ -243,6 +243,22 @@ $Entries['p6_e2e'] = @{
     Sources  = $Entries['bboard_sys_eth'].Sources + @(
         "$VP\yx_a_vq_sender.v",
         'src\eth_udp_tx_gmii.v'
+    )
+}
+
+# ---- 入口 5d: p7_credit（P7-b：credit 回传 + 驱动发送，A→B 闭环自适应）----
+# 判据与 p6_e2e 完全一致（5 帧/金标/AXIS/零丢包）+ credit 诊断（magic/seq/超时）。
+# ★ credit 速率不受 Bresenham 窗口限制：A 按 B 实际 room 发，自动逼近 B 能力上限。
+#   TB 内环回：B 的 credit GMII → A 的 credit RX（同一 gmii_clk 域）。
+#   +CR_CAP=N 可把 B 上报的 room 压到 N（窄带用例：验证 A 正确降速、不丢包）。
+$Entries['p7_credit'] = @{
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E', 'P7_CREDIT')
+    Stream   = 'out\vp_720_5f.yxv2'
+    Golden   = $true
+    PlusArgs = @('+STREAM=out\vp_720_5f.yxv2', '+WD=18000000')
+    Sources  = $Entries['p6_e2e'].Sources + @(
+        "$VP\yx_b_credit_tx.v",
+        "$VP\yx_a_credit_rx.v"
     )
 }
 
