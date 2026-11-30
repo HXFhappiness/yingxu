@@ -114,7 +114,17 @@ module yx_a_vq_sender #(
     //   （帧锁存语义）；"按帧类型分周期"被 credit 取代——credit 自动逼近
     //   B 的真实节奏（死窗期间 B 不消费 → credit 不回来 → A 自动停发）。
     parameter          USE_CREDIT = 0,
-    parameter integer CR_TIMEOUT_CYC = 625000,   // 5 ms 无 credit → 停发（125M）
+    // ---- P7-b 降级兜底（credit 永久消失时不能冻结画面）----
+    //   无 credit 超过 CR_TMO_MS → DEGRADED：切回**开环安全速率**继续播（只是慢）。
+    //   10 ms 的依据：credit 常规上报周期 32 µs（+低水位 2 µs），10 ms = 312 个
+    //   周期；正常链路上不可能连丢 312 包。而 10 ms 的冻结在上板观感上已明显，
+    //   再长就没有意义（用户会先怀疑整机挂了）。
+    //   DEGRADED_KBPS = 2000（2.0 MB/s）的依据：P7-a 在 **16 KB FIFO** 下实测
+    //   `drop=0` 的交付档（KEY 7.2M clk125 窗、平均 1.81 MB/s，见
+    //   docs/YX_BBOARD_P7_PACING_20261128.md §5）。它是"B 入口 FIFO 不变、
+    //   只靠开环节流"时唯一有实测背书的速率。
+    parameter integer CR_TMO_MS      = 10,
+    parameter integer DEGRADED_KBPS  = 2000,
     // credit 窗口 = B FIFO 深度 − 安全余量。余量必须覆盖三项，实测 2048 / 4096 都不够：
     //   ① 往返延迟：RX 快照(64拍) + TX 上报(32µs) + 解析 ≈ 4000 clk125，
     //      12.5 MB/s 下 ≈ 4000 B；
@@ -153,7 +163,12 @@ module yx_a_vq_sender #(
     //   yx_a_credit_rx 的输出口加两级同步 + 拍对齐（P7-c 收尾项）。
     input  wire        cr_update,           // 单拍脉冲：新 credit 到
     input  wire [15:0] cr_room,             // B 侧 room（绝对余量）
-    output reg         cr_timeout_seen      // sticky：无 credit 超 5ms（只慢不丢）
+    output reg         cr_timeout_seen,     // sticky：进过 DEGRADED（观测/告警）
+    // ---- P7-b 对外模式（2 bit，接 B 板状态灯或 TB 观测）----
+    //   2'd0 = CREDIT    跟随 B 的余量（正常）
+    //   2'd1 = DEGRADED  credit 超时，已切回开环 2.0 MB/s（不冻结、不丢包）
+    //   2'd2 = WAIT_FIRST 上电后尚未收到第一个 credit（还没开始发）
+    output wire [1:0]  cr_mode
 );
 
     // =========================================================================
@@ -261,7 +276,34 @@ module yx_a_vq_sender #(
             cr_pace_tick <= 1'b0;
         end
     end
-    wire win_go    = paced && (USE_CREDIT ? cr_pace_tick : pace_tick) && (win_sent < win_total);
+    // =========================================================================
+    // 3b) P7-b 模式状态机：CREDIT / DEGRADED / WAIT_FIRST
+    //   · WAIT_FIRST：上电后尚未收到第一个 credit —— 不发（避免启动即超发）
+    //   · CREDIT    ：跟 B 上报的 room 发
+    //   · DEGRADED  ：超过 CR_TMO_MS 没有任何合法 credit → 切回**开环安全速率**
+    //                 继续播（慢但不丢包、不冻结）。credit 通道是全新硬件（新 PLL、
+    //                 新 TX 引脚、新 CDC），"整条不工作"是板上最可能的故障模式；
+    //                 没有兜底，视频功能会直接归零而不是降级。
+    //   · DEGRADED 的速率 = P7-a 的"按帧类型 Bresenham"，外加 DEGRADED_KBPS 峰值上限。
+    //     P7-a 在 16 KB FIFO 下用该配置实测 drop=0（avg 1.81 MB/s），是本项目唯一
+    //     有实测背书、且不依赖 credit 的速率。
+    // =========================================================================
+    localparam [1:0] MODE_CREDIT   = 2'd0;
+    localparam [1:0] MODE_DEGRADED = 2'd1;
+    localparam [1:0] MODE_WAIT     = 2'd2;
+    localparam [23:0] CR_TMO_CYC   = CR_TMO_MS * 125000;   // ms → clk125 拍数
+    // 降级峰值限速：period ≥ win_total × DEG_DIV → ≤ DEGRADED_KBPS KB/s
+    //   向上取整保证"宁可比目标慢，不可超发"（2000 → 63 拍/字节 = 1.984 MB/s）
+    localparam integer DEG_DIV = (125000 + DEGRADED_KBPS - 1) / DEGRADED_KBPS;
+
+    reg  [1:0]  mode;
+    wire        degr_mode   = (mode == MODE_DEGRADED);
+    wire        credit_mode = (mode == MODE_CREDIT);
+    // credit/WAIT 用快速常数节拍；只有 DEGRADED 回到 Bresenham（USE_CREDIT=0 不变）
+    wire        use_cr_pace = USE_CREDIT && !degr_mode;
+    assign      cr_mode     = mode;
+
+    wire win_go    = paced && (use_cr_pace ? cr_pace_tick : pace_tick) && (win_sent < win_total);
     wire push_byte = src_valid && frag_room && (pass_thru || win_go);
     assign src_ready = frag_room && (pass_thru || win_go);
 
@@ -277,6 +319,16 @@ module yx_a_vq_sender #(
     wire [16:0] body_key = nb2;                                    // KEY: NB×2
     wire [16:0] body_del = {3'b000, mb} + {ch2b, ch1, ch0, 1'b0};  // DELTA: MB + ch×2
     wire [16:0] body_len = (k_b == 8'd0) ? body_key : body_del;
+
+    // ---- DEGRADED 峰值限速（只作用于 USE_CREDIT=1；开环路径逐位不变）----
+    wire [31:0] pro_total  = {16'd0, cb_hi, cb_lo} << 5;         // = 新 win_total
+    wire [31:0] pro_period = (USE_CREDIT && (pro_total * DEG_DIV > PRO_CYC))
+                             ? (pro_total * DEG_DIV) : PRO_CYC;
+    wire [31:0] frh_period = (USE_CREDIT &&
+                              ({15'd0, body_len} * DEG_DIV >
+                               ((k_b == 8'd0) ? T_KEY_CYC : T_DELTA_CYC)))
+                             ? ({15'd0, body_len} * DEG_DIV)
+                             : ((k_b == 8'd0) ? T_KEY_CYC : T_DELTA_CYC);
 
     always @(posedge clk125 or posedge rst_p) begin
         if (rst_p) begin
@@ -330,7 +382,7 @@ module yx_a_vq_sender #(
                 mb        <= (nb32[15:0] + 16'd7) >> 3;
                 nf_left   <= {nf_hi, nf_lo};
                 win_total <= {16'd0, cb_hi, cb_lo} << 5;   // cbn×32
-                period    <= PRO_CYC;
+                period    <= pro_period;
                 win_sent  <= 32'd0;
                 acc       <= 32'd0;
                 hcnt      <= 5'd0;
@@ -347,7 +399,8 @@ module yx_a_vq_sender #(
             PS_FRH: if (push_byte && (fcnt == 3'd4)) begin
                 win_total <= {15'd0, body_len};
                 // ★ 按帧类型选周期：KEY（重载 + 起步死窗）用长周期，DELTA 用短周期
-                period    <= (k_b == 8'd0) ? T_KEY_CYC : T_DELTA_CYC;
+                //   frh_period = 上式 + DEGRADED_KBPS 峰值上限（仅 USE_CREDIT=1）
+                period    <= frh_period;
                 win_sent  <= 32'd0;
                 acc       <= 32'd0;
                 fcnt      <= 3'd0;
@@ -434,15 +487,16 @@ module yx_a_vq_sender #(
     reg [15:0] win_used_base;            // cr_update 时 B 的 FIFO 占用（DEPTH-room）
     reg [15:0] launched_cnt;             // cr_update 后 A 发射的字节数
     reg [15:0] cr_room_cur;              // 采样到的 room（观测）
-    reg [19:0] cr_idle_cnt;              // 距上次 credit 的拍数
+    reg [23:0] cr_idle_cnt;              // 距上次 credit 的拍数（21 位不够 20ms 档）
     wire [15:0] pend_frag    = frag_full ? FRAG_LEN : {4'b0, frag_cnt};
-    wire [15:0] win_margin    = 16'd2048;                 // 安全余量（吸收上报延迟）
     wire       win_over       = (win_used_base + launched_cnt + pend_frag >
                                  CREDIT_WIN);
-    wire       cr_timeout    = (cr_idle_cnt >= CR_TIMEOUT_CYC[19:0]);
+    wire       cr_to          = (cr_idle_cnt >= CR_TMO_CYC);
     // ★ credit_go：开环模式（USE_CREDIT=0）恒 1（行为与 P6/P7-a 完全一致）；
-    //   credit 模式 = B 的 FIFO 占用估计 + 待发片 ≤ CREDIT_WIN 且未超时。
-    wire       credit_go     = (!USE_CREDIT) || (!cr_timeout && !win_over);
+    //   CREDIT = B 的占用估计 + 待发片 ≤ CREDIT_WIN；DEGRADED = 恒 1（开环节流）；
+    //   WAIT_FIRST = 恒 0（还没拿到 B 的任何余量信息）。
+    wire       credit_go     = (!USE_CREDIT) || degr_mode ||
+                               (credit_mode && !win_over);
 
     reg  [2:0]  st;
     reg  [7:0]  gap_cnt;
@@ -467,8 +521,9 @@ module yx_a_vq_sender #(
             win_used_base<= 16'd0;
             launched_cnt<= 16'd0;
             cr_room_cur <= 16'd0;
-            cr_idle_cnt <= 20'd0;
+            cr_idle_cnt <= 24'd0;
             cr_timeout_seen <= 1'b0;
+            mode        <= USE_CREDIT ? MODE_WAIT : MODE_CREDIT;
         end else begin
             tx_en_pulse <= 1'b0;
 
@@ -483,11 +538,17 @@ module yx_a_vq_sender #(
                 //   保守假设 1 个分片（1472 B）在途。余量（8192）再覆盖
                 //   往返延迟与其余量化误差。
                 launched_cnt <= 16'd1472;               // 在途：至少 1 个分片
-                cr_idle_cnt  <= 20'd0;
-            end else if (USE_CREDIT && (cr_idle_cnt != CR_TIMEOUT_CYC[19:0]))
-                cr_idle_cnt <= cr_idle_cnt + 20'd1;
-            if (USE_CREDIT && (cr_idle_cnt == CR_TIMEOUT_CYC[19:0]) && (launched_cnt != 16'd0))
-                cr_timeout_seen <= 1'b1;       // sticky：5ms 无 credit 且有数据待发
+                cr_idle_cnt  <= 24'd0;
+                // ★ 任何合法 credit（magic/长度已在 yx_a_credit_rx 校验）→ 立即回 CREDIT
+                mode         <= MODE_CREDIT;
+            end else if (USE_CREDIT && (cr_idle_cnt != CR_TMO_CYC))
+                cr_idle_cnt <= cr_idle_cnt + 24'd1;
+            // ---- 无 credit 超时 → DEGRADED（开环兜底：慢但不冻结、不丢包）----
+            //   cr_update 同拍优先（下一拍 idle 计数已清零，无需重复判）
+            if (USE_CREDIT && cr_to && !cr_update && (mode != MODE_DEGRADED)) begin
+                mode            <= MODE_DEGRADED;
+                cr_timeout_seen <= 1'b1;       // sticky：进过降级（观测/告警）
+            end
 
             case (st)
             S_IDLE: begin

@@ -217,6 +217,7 @@ module tb_yxvp_bboard;
         ,.cr_update       (a_cr_update)
         ,.cr_room         (a_cr_room)
         ,.cr_timeout_seen (a_cr_timeout)
+        ,.cr_mode         (a_cr_mode)
 `endif
     );
 
@@ -422,20 +423,68 @@ module tb_yxvp_bboard;
     wire        cr_gmii_tx_clk, cr_gmii_txen;
     wire [7:0]  cr_gmii_txd;
     wire        cr_gmii_rx_clk = gmii_clk;          // 仿真内环回（板上为 A 的 RX 域）
-    wire [7:0]  cr_gmii_rxd  = cr_gmii_txd;
-    wire        cr_gmii_rxdv = cr_gmii_txen;
+
+    // ---- 鲁棒性注入（P7-b 补强 §2.2）----
+    //   +CR_LOSS=K     每发 K 个 credit 包，**整包丢弃** 1 个（模拟链路丢包）
+    //   +CR_SILENT=us  从 +CR_SILENT_AT（默认 1000 µs）起静默 us 微秒；0 = 永久
+    //   注入点选在 GMII 环回线上（rxdv 拉低 = 包根本没到 A），与真实丢包等价；
+    //   不改 credit TX/RX 任何 RTL。
+    integer cr_loss      = 0;
+    integer cr_silent_us = -1;
+    integer cr_silent_at = 1000;
+    initial begin
+        if (!$value$plusargs("CR_LOSS=%d",   cr_loss))      cr_loss      = 0;
+        if (!$value$plusargs("CR_SILENT=%d", cr_silent_us)) cr_silent_us = -1;
+        if (!$value$plusargs("CR_SILENT_AT=%d", cr_silent_at)) cr_silent_at = 1000;
+    end
+
+    integer cr_cyc      = 0;          // clk125 拍计数（8 ns/拍 → 125 拍/µs）
+    integer cr_pkt_seen = 0;          // 已出现的 credit 包（首拍上升沿计）
+    reg     cr_txen_d   = 1'b0;
+    reg     cr_drop_pkt = 1'b0;       // 当前包整包丢弃（保持到 txen 落下）
+    wire    cr_start    = cr_gmii_txen && !cr_txen_d;
+    wire    cr_drop_now = (cr_loss > 0) && ((cr_pkt_seen + 1) % cr_loss == 0);
+    always @(posedge gmii_clk) begin
+        cr_cyc    <= cr_cyc + 1;
+        cr_txen_d <= cr_gmii_txen;
+        if (cr_start)              cr_pkt_seen <= cr_pkt_seen + 1;
+        if (cr_start)              cr_drop_pkt <= cr_drop_now;
+        else if (!cr_gmii_txen)    cr_drop_pkt <= 1'b0;
+    end
+
+    wire cr_in_silence = (cr_silent_us >= 0) &&
+                         (cr_cyc >= cr_silent_at * 125) &&
+                         ((cr_silent_us == 0) ||
+                          (cr_cyc < (cr_silent_at + cr_silent_us) * 125));
+    // 首拍组合屏蔽（否则丢包只丢到包身，留下半截垃圾帧）
+    wire cr_block = cr_in_silence || cr_drop_pkt || (cr_start && cr_drop_now);
+
+    wire [7:0]  cr_gmii_rxd  = cr_block ? 8'h00 : cr_gmii_txd;
+    wire        cr_gmii_rxdv = cr_block ? 1'b0  : cr_gmii_txen;
 
     // 窄带用例（+CR_CAP=N）：TB 侧把 B 上报的 room 压到 N（验证 A 正确降速、不丢包）
-    integer     cr_cap = 0;
+    integer     cr_cap    = 0;
+    reg         cr_cap_on = 1'b0;
     // ★ credit 上报"有效空余" = min(字节 FIFO 空余, 描述符空余 × 1472)。
     //   只报字节空余会有 drop=1：死窗期间 B 消费者停 → 描述符 FIFO（16 深）攒满
     //   → 后续包被 start_ok=!desc_full 整包拒收，而字节 FIFO 仍显示有空余。
     wire [31:0] cr_desc_bytes = {16'd0, u_ethrx.desc_room} * 32'd1472;
     wire [15:0] cr_room_min = (cr_desc_bytes < {16'd0, u_ethrx.fifo_room})
                               ? cr_desc_bytes[15:0] : u_ethrx.fifo_room;
-    wire [15:0] cr_room_eff = (cr_cap != 0 && cr_room_min > cr_cap[15:0])
+    // ★ N=0 是合法档（"一点余量都不给，A 必须完全停发且不死锁"），
+    //   所以不能拿 cr_cap!=0 当开关，另立 on 标志。
+    // +CR_CAP_REL=us：从 0 起 us 微秒后解除 CAP（0 = 永不解除）。用于证明
+    //   "N=0 停发不是死锁"——解除后 A 必须恢复发送并跑完全流（drop=0）。
+    integer     cr_cap_rel_us = 0;
+    initial if (!$value$plusargs("CR_CAP_REL=%d", cr_cap_rel_us)) cr_cap_rel_us = 0;
+    wire cr_cap_active = cr_cap_on &&
+                         ((cr_cap_rel_us == 0) || (cr_cyc < cr_cap_rel_us * 125));
+    wire [15:0] cr_room_eff = (cr_cap_active && cr_room_min > cr_cap[15:0])
                               ? cr_cap[15:0] : cr_room_min;
-    initial if (!$value$plusargs("CR_CAP=%d", cr_cap)) cr_cap = 0;
+    initial begin
+        if ($value$plusargs("CR_CAP=%d", cr_cap)) cr_cap_on = 1'b1;
+        else cr_cap = 0;
+    end
 
     yx_b_credit_tx #(
         .DST_MAC  (ETH_SRC_MAC),              // 板 A MAC（数据流 SRC）
@@ -462,6 +511,7 @@ module tb_yxvp_bboard;
     wire [7:0]  a_cr_seq;
     wire [15:0] a_cr_pkts, a_cr_magic_errs, a_cr_seq_gaps, a_cr_len_errs;
     wire        a_cr_timeout;
+    wire [1:0]  a_cr_mode;
 
     yx_a_credit_rx #(
         .LOCAL_MAC  (ETH_SRC_MAC),            // 板 A MAC（credit 的目的地）
@@ -1264,10 +1314,42 @@ module tb_yxvp_bboard;
     end
 
     initial begin : e2esrc
+        integer gwait, gsp, gpk;
         wait (init_done === 1'b1);
         // st===0 且 ps===4（PS_DONE）：流已全部交出且解析器收尾
-        while (!(a_src_done && u_asender.st === 3'd0 && u_asender.ps === 3'd4))
+        // ★ 收尾必须**限时**：无界等待会让仿真在卡死时空转并烧满一核
+        //   （2026-11-30 实测：t=4.75M 后卡住，vvp 白烧 35 分钟 CPU）。
+        //   超时 → 打印 A/credit/B 三方状态后强制收尾，让 TB 照常出 GATE/VERDICT。
+        // ★ 计时口径必须是"**零进展**持续时间"，不是"从 init 起算"：
+        //   一轮完整流 49 ms，从 init 起算的 16 ms 看门狗会在健康运行中误触发
+        //   （实测把 eth_tx_done 提前置 1，主循环 POLL 停在中途）。
+        //   进度 = 源字节指针 a_sp 或已发报文数变化；B 的死窗最长 ~15 ms，
+        //   所以"32 ms 零进展"才判卡死。
+        gwait = 0; gsp = -1; gpk = -1;
+        while (!(a_src_done && u_asender.st === 3'd0 && u_asender.ps === 3'd4)) begin
             @(posedge gmii_clk);
+            if ((a_sp != gsp) || (u_asender.tx_pkt_cnt != gpk)) begin
+                gsp = a_sp; gpk = u_asender.tx_pkt_cnt; gwait = 0;
+            end else
+                gwait = gwait + 1;
+            if (gwait >= 4000000) begin      // 32 ms 零进展
+                $display("E2ETX-STALL sp=%0d slen=%0d done=%b ps=%0d st=%0d win=%0d/%0d flush=%b idle=%0d",
+                         a_sp, slen, a_src_done, u_asender.ps, u_asender.st,
+                         u_asender.win_sent, u_asender.win_total,
+                         u_asender.flush_req, u_asender.idle_cnt);
+                $display("E2ETX-STALL src: v=%b rdy=%b frq=%0d fringe=%0d paced=%b win_go=%b cpt=%b ppt=%b X=%b%b",
+                         a_src_valid, a_src_ready, u_asender.frag_cnt,
+                         u_asender.frag_empty, u_asender.paced, u_asender.win_go,
+                         u_asender.cr_pace_tick, u_asender.pace_tick,
+                         (^u_asender.frag_cnt === 1'bx), (^u_asender.st === 1'bx));
+                $display("E2ETX-STALL cr: mode=%0d base=%0d laun=%0d room=%0d idle=%0d upd=%b | B room=%0d desc=%0d",
+                         a_cr_mode, u_asender.win_used_base, u_asender.launched_cnt,
+                         u_asender.cr_room_cur, u_asender.cr_idle_cnt, a_cr_update,
+                         u_ethrx.fifo_room, u_ethrx.desc_room);
+                eth_tx_done = 1'b1;
+                disable e2esrc;
+            end
+        end
         repeat (400) @(posedge gmii_clk);      // 让末片 tx_done/包间隔落定
         eth_tx_done = 1'b1;
         st_cyc_tx   = st_cyc;
@@ -1346,7 +1428,35 @@ module tb_yxvp_bboard;
     // ================= 主控 =================
     integer wd = 12000000;
     integer cyc = 0;
-    reg     init_done = 1'b0;    // 顶层 SDRAM 初始化完成（ETH 发送进程的门）
+    reg     init_done = 1'b0;
+`ifdef P7_CREDIT
+    // ---- 卡死定性心跳（gmii_clk 域）----
+    //   POLL 全在 clk100 域：若 clk100 停摆/X，POLL 全部静默但 gmii_clk 仍在跑。
+    //   本探针用 gmii_clk 打印 cyc/$time/clk100 是否 X/A 状态，区分
+    //   "clk100 停摆" 与 "整个仿真器时停"。
+    integer hb = 0, stallc = 0, sp_prev = -1;
+    always @(posedge gmii_clk) begin
+        hb = hb + 1;
+        if (a_sp != sp_prev) begin sp_prev = a_sp; stallc = 0; end
+        else stallc = stallc + 1;
+        // 源停滞 1.2 ms → 立即转储 A 内部状态（不等待收尾看门狗，省 30 分钟墙钟）
+        if (stallc == 150000 || stallc == 600000 || stallc == 1500000) begin
+            $display("STALLDUMP sc=%0d t=%0t cyc=%0d sp=%0d slen=%0d done=%b clk100X=%b",
+                     stallc, $time, cyc, a_sp, slen, a_src_done, (^clk100 === 1'bx));
+            $display("  A: ps=%0d st=%0d win=%0d/%0d flush=%b idle=%0d v=%b rdy=%b frq=%0d femp=%b paced=%b cpt=%b pkt=%b wgo=%b",
+                     u_asender.ps, u_asender.st, u_asender.win_sent, u_asender.win_total,
+                     u_asender.flush_req, u_asender.idle_cnt, a_src_valid, a_src_ready,
+                     u_asender.frag_cnt, u_asender.frag_empty, u_asender.paced,
+                     u_asender.cr_pace_tick, u_asender.pace_tick, u_asender.win_go);
+            $display("  CR: mode=%0d base=%0d laun=%0d room=%0d idle=%0d upd=%b pk=%0d | B room=%0d desc=%0d txd=%b",
+                     a_cr_mode, u_asender.win_used_base, u_asender.launched_cnt,
+                     u_asender.cr_room_cur, u_asender.cr_idle_cnt, a_cr_update,
+                     a_cr_pkts, u_ethrx.fifo_room, u_ethrx.desc_room, u_asender.tx_done);
+        end
+        if (hb % 2000000 == 0)
+            $display("HB t=%0t cyc=%0d sp=%0d room=%0d mode=%0d", $time, cyc, a_sp, u_ethrx.fifo_room, a_cr_mode);
+    end
+`endif    // 顶层 SDRAM 初始化完成（ETH 发送进程的门）
     initial begin
         if (!$value$plusargs("STREAM=%s", path)) begin $display("TB-ERR: +STREAM 必需"); $finish; end
         if (!$value$plusargs("WD=%d", wd)) wd = 12000000;
@@ -1481,14 +1591,16 @@ module tb_yxvp_bboard;
 `endif
 `ifdef P6_E2E
 `ifdef P7_CREDIT
-                $display("POLLCR t=%0d cr_pkts=%0d cr_room=%0d cr_seq=%0d to=%b gaps=%0d mag=%0d len=%0d | tx_sent=%0d tx_room=%0d | a_base=%0d a_laun=%0d",
+                $display("POLLCR t=%0d cr_pkts=%0d cr_room=%0d cr_seq=%0d to=%b gaps=%0d mag=%0d len=%0d | tx_sent=%0d tx_room=%0d | a_base=%0d a_laun=%0d mode=%0d cap=%0d/%b loss=%0d drop=%0d sil=%0d",
                          cyc, a_cr_pkts, a_cr_room, a_cr_seq, a_cr_timeout,
                          a_cr_seq_gaps, a_cr_magic_errs, a_cr_len_errs,
                          u_credittx.cr_sent_cnt, u_credittx.cr_room_last,
-                         u_asender.win_used_base, u_asender.launched_cnt);
+                         u_asender.win_used_base, u_asender.launched_cnt,
+                         a_cr_mode, cr_cap, cr_cap_active, cr_loss, cr_drop_pkt,
+                         cr_in_silence);
 `endif
-                $display("POLLETH t=%0d ok=%0d drop=%0d bytes=%0d room=%0d | a: ps=%0d st=%0d pkt=%0d byte=%0d short=%0d frm=%0d win=%0d/%0d sp=%0d clk125=%0d",
-                         cyc, eth_ok_cnt, eth_drop_cnt, eth_byte_cnt, eth_room,
+                $display("POLLETH t=%0d tt=%0t ok=%0d drop=%0d bytes=%0d room=%0d | a: ps=%0d st=%0d pkt=%0d byte=%0d short=%0d frm=%0d win=%0d/%0d sp=%0d clk125=%0d",
+                         cyc, $time, eth_ok_cnt, eth_drop_cnt, eth_byte_cnt, eth_room,
                          u_asender.ps, u_asender.st, a_tx_pkt, a_tx_byte,
                          a_tx_short, a_tx_frame,
                          u_asender.win_sent, u_asender.win_total, a_sp, p6_clk125);

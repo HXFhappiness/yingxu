@@ -50,7 +50,8 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'mdio', 'phy_init')]
-    [string]$Entry
+    [string]$Entry,
+    [switch]$CompileOnly
 )
 
 $ErrorActionPreference = 'Stop'
@@ -374,6 +375,7 @@ if ($rc -ne 0) {
     exit 1
 }
 Write-Output ('COMPILE-OK vvp=' + $VvpPath)
+if ($CompileOnly) { exit 0 }
 
 # ============================ 运行 ============================
 $simArg = $VvpPath
