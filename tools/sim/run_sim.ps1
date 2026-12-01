@@ -253,13 +253,21 @@ $Entries['p6_e2e'] = @{
 #   TB 内环回：B 的 credit GMII → A 的 credit RX（同一 gmii_clk 域）。
 #   +CR_CAP=N 可把 B 上报的 room 压到 N（窄带用例：验证 A 正确降速、不丢包）。
 $Entries['p7_credit'] = @{
-    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E', 'P7_CREDIT')
+    # ★ P7-c：加 CREDIT_TX —— 让**板级 TX 通路**（credit_tx + gmii_to_rgmii + PLL +
+    #   ODDR shim）也一起例化/编译，保证 TD 的源单在仿真侧同样能过 elaboration。
+    #   credit 协议环回仍走 TB 的 GMII 直连（保持 P7-b 判据不变）；
+    #   A 侧 CDC（yx_a_credit_cdc）已串在 credit_rx → 发送器之间。
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E', 'P7_CREDIT', 'CREDIT_TX')
     Stream   = 'out\vp_720_5f.yxv2'
     Golden   = $true
     PlusArgs = @('+STREAM=out\vp_720_5f.yxv2', '+WD=18000000')
     Sources  = $Entries['p6_e2e'].Sources + @(
         "$VP\yx_b_credit_tx.v",
-        "$VP\yx_a_credit_rx.v"
+        "$VP\yx_a_credit_rx.v",
+        "$VP\yx_a_credit_cdc.v",
+        "$BSHM\pll_eth_tx_125m.v",        # sim shim（TD 用 al_ip 的真 PLL）
+        'src\gmii_to_rgmii.v',
+        "$BSHM\ODDR_0.v"
     )
 }
 

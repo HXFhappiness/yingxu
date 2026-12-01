@@ -25,6 +25,10 @@ module yingxu_vq_board_b #(
     output wire       eth_rst_n,
     output wire       eth_mdc,
     inout  wire       eth_mdio,
+    // 以太网 RGMII 发送（P7-c：credit 回传；-DCREDIT_TX 门控，缺省恒 0）
+    output wire       eth_txc,
+    output wire [3:0] eth_txd,
+    output wire       eth_txen,
     // HDMI TMDS
     // ★ 不含 DDC：AC201 的 HDMI 口 DDC 未接到 FPGA（引脚信息表 HDMI 段只有
     //   TMDS 四对差分，见 D:\pin_table.txt:95-103；A 板 design_top_wrapper 也
@@ -65,6 +69,9 @@ module yingxu_vq_board_b #(
         .eth_rst_n     (eth_rst_n),
         .eth_mdc       (eth_mdc),
         .eth_mdio      (eth_mdio),
+        .eth_txc       (eth_txc),
+        .eth_txd       (eth_txd),
+        .eth_txen      (eth_txen),
         .ix_wr_valid   (),
         .ix_wr_addr    (),
         .ix_wr_data    (),

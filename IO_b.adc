@@ -7,9 +7,9 @@
 #     SD/UART/LED/KEY/SW/BEEP/IR/gpio_*）与 TFT 已删除。
 #   ★ SDRAM 无条目：EG4S20 专用 SDRAM 硬接口由 sdram_ip.v 内
 #     EG_PHY_SDRAM_2M_32 自动映射，不占通用引脚（与 A 板一致）。
-#   ★ 以太网为 RGMII（eth_rxc/rxd[3:0]/rxdv 为 DDR 输入；本设计只收不发，
-#     故不约束 eth_gtxc/eth_txd/eth_txen —— 需要发送时再补，且必须先有
-#     125MHz TX 时钟源，见 docs/YX_BBOARD_P5_TD_20261123.md）。
+#   ★ 以太网为 RGMII：RX（eth_rxc/rxd[3:0]/rxdv）为 DDR 输入；
+#     TX（eth_txc/eth_txd[3:0]/eth_txen）由 P7-c 的 125MHz TX PLL 驱动，
+#     见下方"RGMII 发送"段与 docs/YX_BBOARD_P7C_BOARD_20261201.md。
 # =============================================================================
 
 # ---- 系统时钟 / 复位 ----
@@ -33,6 +33,17 @@ set_pin_assignment	{ eth_rxd[1] }	{ LOCATION = H16; IOSTANDARD = LVCMOS33; PULLT
 set_pin_assignment	{ eth_rxd[2] }	{ LOCATION = G16; IOSTANDARD = LVCMOS33; PULLTYPE = PULLUP; }
 set_pin_assignment	{ eth_rxd[3] }	{ LOCATION = F15; IOSTANDARD = LVCMOS33; PULLTYPE = PULLUP; }
 set_pin_assignment	{ eth_rxdv }	{ LOCATION = E12; IOSTANDARD = LVCMOS33; PULLTYPE = PULLUP; }
+# ---- 以太网 RGMII 发送（P7-c：credit 回传；-DCREDIT_TX 构建）----
+#   引脚来源：D:\pin_table.txt 千兆以太网段（RGMII_TXC / RGMII_TX_CTL / RGMII_TXD0-3）。
+#   ★ 这 6 个引脚在缺省构建（无 CREDIT_TX）里由 RTL 恒驱动 0，属"已约束、有驱动"，
+#     不会触发 BIT-8123（unconstrained io）。
+set_pin_assignment	{ eth_txc }	{ LOCATION = E15; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = NONE; }
+set_pin_assignment	{ eth_txen }	{ LOCATION = F16; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = NONE; }
+set_pin_assignment	{ eth_txd[0] }	{ LOCATION = E16; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = NONE; }
+set_pin_assignment	{ eth_txd[1] }	{ LOCATION = F14; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = NONE; }
+set_pin_assignment	{ eth_txd[2] }	{ LOCATION = F13; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = NONE; }
+set_pin_assignment	{ eth_txd[3] }	{ LOCATION = D16; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = NONE; }
+
 # 控制类：PHY 复位（低有效，跟随板级复位）+ MDIO 空闲高（未实现 PHY 配置，
 # 见 P5 文档"以太网 bring-up 缺口"）
 set_pin_assignment	{ eth_rst_n }	{ LOCATION = C15; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = NONE; }

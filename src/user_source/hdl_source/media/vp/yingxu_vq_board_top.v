@@ -54,6 +54,12 @@ module yingxu_vq_board_top #(
     output wire        eth_rst_n,      // PHY 复位（低有效，跟随板级复位）
     output wire        eth_mdc,        // Clause 22 MDIO 时钟（yx_b_mdio 驱动）
     inout  wire        eth_mdio,       // Clause 22 MDIO 数据（三态；板上 PULLUP）
+    // ---- 以太网 RGMII 发送（P7-c；-DCREDIT_TX 门控）----
+    //   credit 反压通道的回传方向：125M TX PLL → credit_tx → gmii_to_rgmii。
+    //   缺省（无 CREDIT_TX）恒 0，不占逻辑。
+    output wire        eth_txc,
+    output wire [3:0]  eth_txd,
+    output wire        eth_txen,
 
     // ---- 索引缓冲 SDRAM 口（顶层引出，随机访问）----
     output wire          ix_wr_valid,
@@ -123,6 +129,11 @@ module yingxu_vq_board_top #(
 
     wire clk100;                           // 控制器内部 PLL 输出（本顶层唯一逻辑域）
     assign dbg_clk100 = clk100;
+
+    // ---- P7-c：credit 回传用到的两个观测信号（无论是否 CREDIT_TX 都声明，
+    //      不用的构建里会被综合裁掉）----
+    wire [15:0] eth_fifo_room_w;           // yx_b_eth_rx 字节 FIFO 空余（125M RX 域）
+    wire        eth_rx_clk125_w;           // yx_b_eth_rx 的 125M RX 域时钟
     wire ix_rdy_w;
 
     // ================= 视频前端 =================
@@ -183,6 +194,64 @@ module yingxu_vq_board_top #(
 
     // MDIO 三态：oe=0 时释放总线（板上 PULLUP 拉高；读操作的 TA/数据相位由 PHY 驱动）
     assign eth_mdio = mdio_oe_w ? mdio_o_w : 1'bz;
+
+    // ================= P7-c：credit 回传发送通路（板 B 纯增量）=================
+    // 链路：125M TX PLL → yx_b_credit_tx（UDP/24B credit）→ gmii_to_rgmii
+    //       → eth_txc/eth_txd[3:0]/eth_txen（RGMII，6 个引脚见 IO_b.adc）
+    // ★ 门控：定义 CREDIT_TX 才例化；缺省构建与 6381181 逐位一致（本块整体消失）。
+    // ★ RX 侧一行未动（yx_b_eth_rx / rgmii_to_gmii 保持原样）。
+`ifdef CREDIT_TX
+    wire        cr_tx_clk125_w;
+    wire        cr_pll_lock_w;
+    wire        cr_gmii_tx_clk_w;
+    wire [7:0]  cr_gmii_txd_w;
+    wire        cr_gmii_txen_w;
+    wire        cr_tx_rst_p = ~rst_n | ~cr_pll_lock_w;   // 高有效：复位或 PLL 未锁
+
+    // 50M → 125M（FCBLK_DIV=20 / CLKC0_DIV=8 = ×2.5；VCO=1000M 与 Sdram_PLL 同）
+    pll_eth_tx_125m u_eth_tx_pll (
+        .refclk  (ref_clk),
+        .reset   (1'b0),
+        .extlock (cr_pll_lock_w),
+        .clk0_out(cr_tx_clk125_w)
+    );
+
+    yx_b_credit_tx #(
+        .DST_MAC  (48'h00_0a_35_01_fe_c0),   // 板 A MAC（数据流 SRC）
+        .DST_IP   (32'hc0_a8_00_02),         // 板 A IP 192.168.0.2
+        .DST_PORT (16'd5001),                // credit 专用端口
+        .SRC_MAC  (LOCAL_MAC),
+        .SRC_IP   (LOCAL_IP),
+        .SRC_PORT (16'd5001)
+    ) u_credit_tx (
+        .rx_clk125  (eth_rx_clk125_w),       // 与 yx_b_eth_rx 的 fifo_room 同域
+        .rx_rst_p   (~rst_n),
+        .fifo_room  (eth_fifo_room_w),
+        .tx_clk125  (cr_tx_clk125_w),
+        .tx_rst_p   (cr_tx_rst_p),
+        .gmii_tx_clk(cr_gmii_tx_clk_w),
+        .gmii_txd   (cr_gmii_txd_w),
+        .gmii_txen  (cr_gmii_txen_w),
+        .cr_sent_cnt(),
+        .cr_room_last()
+    );
+
+    gmii_to_rgmii u_gmii2rgmii (
+        .reset_n      (~cr_tx_rst_p),
+        .gmii_tx_clk  (cr_gmii_tx_clk_w),
+        .gmii_txd     (cr_gmii_txd_w),
+        .gmii_txen    (cr_gmii_txen_w),
+        .gmii_txer    (1'b0),                // UDP 无错包指示（txer 由核内部产生但本通路恒好）
+        .rgmii_tx_clk (eth_txc),
+        .rgmii_txd    (eth_txd),
+        .rgmii_txen   (eth_txen)
+    );
+`else
+    // 缺省构建：TX 组恒 0（引脚在板上无驱动，PHY 侧无包发出）
+    assign eth_txc  = 1'b0;
+    assign eth_txd  = 4'd0;
+    assign eth_txen = 1'b0;
+`endif
 
     // ================= 板级状态指示灯（4 个用户 LED）=================
     // 为什么需要它：B 板此前是"哑板"——上板后若收不到包，无法区分
@@ -385,9 +454,9 @@ module yingxu_vq_board_top #(
         .pkt_ok_cnt   (),
         .pkt_drop_cnt (),
         .byte_cnt     (),
-        .fifo_room    (),
+        .fifo_room    (eth_fifo_room_w),
         .desc_room    (),
-        .rx_clk125    ()
+        .rx_clk125    (eth_rx_clk125_w)
     );
 `endif
 

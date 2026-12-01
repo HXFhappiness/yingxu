@@ -351,14 +351,16 @@ WD=10M 会在收尾段被掐断（`frames_done=4 / bands=721`，假 FAIL；credi
 3. ~~TD route~~ ✅（见 §8.2）
 4. ~~`+CR_CAP=N` 窄带用例~~ ✅ 七档跑完（见 §5.4）
 5. ~~`+CR_LOSS` / `+CR_SILENT` 注入用例 + DEGRADED 兜底~~ ✅（见 §5.5、§3.5）
-6. **板级集成（完全未做）**：
-   - 新增 125 MHz TX PLL（EG4S20 共 4 个，B 现用 2 个，余 2 个）
-   - `gmii_to_rgmii` TX 通路（含 ODDR）
-   - 6 个 RGMII TX 引脚约束（`E15`/`F16`/`E16`/`F14`/`F13`/`D16`，LVCMOS33 /
-     DRIVESTRENGTH=8 / PULLTYPE=NONE）
-   - SDC：新 125 MHz 域与 sdram/pixel 域异步，`set_false_path` 只用于真跨域
-   - **A 侧 credit RX 的跨域 CDC**：仿真内环回同域，板上 RX/TX 域不同源，
-     需在 `yx_a_credit_rx` 输出口加两级同步 + 拍对齐
+6. ~~**板级集成**~~ ✅ **P7-c 已完成**（2026-12-01）：
+   - 125 MHz TX PLL（`al_ip/pll_eth_tx_125m`，VCO 1000M / DIV 8）
+   - `gmii_to_rgmii` TX 通路（`ODDR_0` × 3），顶层 `CREDIT_TX` 门控
+   - 6 个 RGMII TX 引脚约束（`E15`/`F16`/`E16`/`F14`/`F13`/`D16`）
+   - SDC 第 8 时钟域 + 4 条异步组（USR-8225=0）
+   - A 侧 `yx_a_credit_cdc`（两相握手，seq 旧包丢弃）
+   - TD：SWNS **+0.228 ns**、`bram32k` 14/16、`#IO` 19→**25**、新域零违例
+   详见 [YX_BBOARD_P7C_BOARD_20261201.md](YX_BBOARD_P7C_BOARD_20261201.md)。
+   残留（不影响仿真链路）：RGMII TX 输出延时约束（缺 PHY TX 侧 tsetup/thold）、
+   上板实测（本轮按纪律不烧录/不生成 bit）。
 
 ---
 

@@ -506,12 +506,65 @@ module tb_yxvp_bboard;
         .cr_room_last()
     );
 
-    wire        a_cr_update;
-    wire [15:0] a_cr_room;
-    wire [7:0]  a_cr_seq;
+    // ---- 原始输出（credit RX 域 = gmii_clk）----
+    wire        a_cr_update_raw;
+    wire [15:0] a_cr_room_raw;
+    wire [7:0]  a_cr_seq_raw;
     wire [15:0] a_cr_pkts, a_cr_magic_errs, a_cr_seq_gaps, a_cr_len_errs;
     wire        a_cr_timeout;
     wire [1:0]  a_cr_mode;
+
+    // ---- P7-c §2.5：A 侧 CDC（板 A 的 RX 域 → 发送器域）----
+    //   仿真里两域同用 gmii_clk（无法在 RTL 仿真里造亚稳），但**模块是真的**：
+    //   两相握手 + 两级同步。板上 A 的 RX(PHY RXC) 与 TX(A 自有 PLL) 不同源。
+    //   +CR_JITTER=N：把更新随机延后 0..N 拍（打乱更新时刻，验证"旧 room 不会超发"）。
+    integer     cr_jitter = 0;
+    initial if (!$value$plusargs("CR_JITTER=%d", cr_jitter)) cr_jitter = 0;
+
+    reg  [15:0] j_room_r; reg [7:0] j_seq_r;
+    reg         j_pend;   reg [15:0] j_del;  reg j_upd_r;
+    reg  [15:0] j_lfsr = 16'hACE1;
+    always @(posedge gmii_clk or negedge rst_n) begin
+        if (!rst_n) begin
+            j_pend <= 1'b0; j_upd_r <= 1'b0; j_del <= 16'd0;
+            j_room_r <= 16'd0; j_seq_r <= 8'd0;
+        end else begin
+            j_lfsr  <= {j_lfsr[14:0], j_lfsr[15]^j_lfsr[13]^j_lfsr[12]^j_lfsr[10]};
+            j_upd_r <= 1'b0;
+            if (a_cr_update_raw && (cr_jitter > 0)) begin
+                j_room_r <= a_cr_room_raw;
+                j_seq_r  <= a_cr_seq_raw;
+                j_pend   <= 1'b1;
+                j_del    <= j_lfsr % (cr_jitter + 1);
+            end else if (j_pend) begin
+                if (j_del == 16'd0) begin j_pend <= 1'b0; j_upd_r <= 1'b1; end
+                else                j_del <= j_del - 16'd1;
+            end
+        end
+    end
+    wire        j_upd  = (cr_jitter == 0) ? a_cr_update_raw : j_upd_r;
+    wire [15:0] j_room = (cr_jitter == 0) ? a_cr_room_raw   : j_room_r;
+    wire [7:0]  j_seq  = (cr_jitter == 0) ? a_cr_seq_raw    : j_seq_r;
+
+    wire        a_cr_update;               // CDC 输出 → 发送器
+    wire [15:0] a_cr_room;
+    wire [7:0]  a_cr_seq;
+    wire [15:0] cdc_ovf, cdc_dup;
+
+    yx_a_credit_cdc u_credit_cdc (
+        .src_clk    (gmii_clk),            // 板上 = A 的 PHY RXC
+        .src_rst_p  (~rst_n),
+        .src_update (j_upd),
+        .src_room   (j_room),
+        .src_seq    (j_seq),
+        .dst_clk    (gmii_clk),            // 板上 = A 自有 PLL 125M
+        .dst_rst_p  (~rst_n),
+        .dst_update (a_cr_update),
+        .dst_room   (a_cr_room),
+        .dst_seq    (a_cr_seq),
+        .ovf_drops  (cdc_ovf),
+        .dup_drops  (cdc_dup)
+    );
 
     yx_a_credit_rx #(
         .LOCAL_MAC  (ETH_SRC_MAC),            // 板 A MAC（credit 的目的地）
@@ -522,9 +575,9 @@ module tb_yxvp_bboard;
         .reset_p       (~rst_n),
         .gmii_rxd      (cr_gmii_rxd),
         .gmii_rxdv     (cr_gmii_rxdv),
-        .cr_update     (a_cr_update),
-        .cr_room       (a_cr_room),
-        .cr_seq        (a_cr_seq),
+        .cr_update     (a_cr_update_raw),
+        .cr_room       (a_cr_room_raw),
+        .cr_seq        (a_cr_seq_raw),
         .cr_pkts       (a_cr_pkts),
         .cr_magic_errs (a_cr_magic_errs),
         .cr_seq_gaps   (a_cr_seq_gaps),
@@ -1599,13 +1652,13 @@ module tb_yxvp_bboard;
 `endif
 `ifdef P6_E2E
 `ifdef P7_CREDIT
-                $display("POLLCR t=%0d cr_pkts=%0d cr_room=%0d cr_seq=%0d to=%b gaps=%0d mag=%0d len=%0d | tx_sent=%0d tx_room=%0d | a_base=%0d a_laun=%0d mode=%0d cap=%0d/%b loss=%0d drop=%0d sil=%0d",
+                $display("POLLCR t=%0d cr_pkts=%0d cr_room=%0d cr_seq=%0d to=%b gaps=%0d mag=%0d len=%0d | tx_sent=%0d tx_room=%0d | a_base=%0d a_laun=%0d mode=%0d cap=%0d/%b loss=%0d drop=%0d sil=%0d cdc=%0d/%0d jit=%0d",
                          cyc, a_cr_pkts, a_cr_room, a_cr_seq, a_cr_timeout,
                          a_cr_seq_gaps, a_cr_magic_errs, a_cr_len_errs,
                          u_credittx.cr_sent_cnt, u_credittx.cr_room_last,
                          u_asender.win_used_base, u_asender.launched_cnt,
                          a_cr_mode, cr_cap, cr_cap_active, cr_loss, cr_drop_pkt,
-                         cr_in_silence);
+                         cr_in_silence, cdc_ovf, cdc_dup, cr_jitter);
 `endif
                 $display("POLLETH t=%0d tt=%0t ok=%0d drop=%0d bytes=%0d room=%0d | a: ps=%0d st=%0d pkt=%0d byte=%0d short=%0d frm=%0d win=%0d/%0d sp=%0d clk125=%0d",
                          cyc, $time, eth_ok_cnt, eth_drop_cnt, eth_byte_cnt, eth_room,
