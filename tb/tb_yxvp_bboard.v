@@ -1342,10 +1342,16 @@ module tb_yxvp_bboard;
                          u_asender.frag_empty, u_asender.paced, u_asender.win_go,
                          u_asender.cr_pace_tick, u_asender.pace_tick,
                          (^u_asender.frag_cnt === 1'bx), (^u_asender.st === 1'bx));
+`ifdef P7_CREDIT
                 $display("E2ETX-STALL cr: mode=%0d base=%0d laun=%0d room=%0d idle=%0d upd=%b | B room=%0d desc=%0d",
                          a_cr_mode, u_asender.win_used_base, u_asender.launched_cnt,
                          u_asender.cr_room_cur, u_asender.cr_idle_cnt, a_cr_update,
                          u_ethrx.fifo_room, u_ethrx.desc_room);
+`else
+                $display("E2ETX-STALL (opens) base=%0d laun=%0d | B room=%0d desc=%0d",
+                         u_asender.win_used_base, u_asender.launched_cnt,
+                         u_ethrx.fifo_room, u_ethrx.desc_room);
+`endif
                 eth_tx_done = 1'b1;
                 disable e2esrc;
             end
@@ -1430,7 +1436,8 @@ module tb_yxvp_bboard;
     integer cyc = 0;
     reg     init_done = 1'b0;
 `ifdef P7_CREDIT
-    // ---- 卡死定性心跳（gmii_clk 域）----
+`ifdef P6_E2E
+    // ---- 卡死定性心跳 + 源停滞转储（gmii_clk 域）----
     //   POLL 全在 clk100 域：若 clk100 停摆/X，POLL 全部静默但 gmii_clk 仍在跑。
     //   本探针用 gmii_clk 打印 cyc/$time/clk100 是否 X/A 状态，区分
     //   "clk100 停摆" 与 "整个仿真器时停"。
@@ -1456,6 +1463,7 @@ module tb_yxvp_bboard;
         if (hb % 2000000 == 0)
             $display("HB t=%0t cyc=%0d sp=%0d room=%0d mode=%0d", $time, cyc, a_sp, u_ethrx.fifo_room, a_cr_mode);
     end
+`endif
 `endif    // 顶层 SDRAM 初始化完成（ETH 发送进程的门）
     initial begin
         if (!$value$plusargs("STREAM=%s", path)) begin $display("TB-ERR: +STREAM 必需"); $finish; end
