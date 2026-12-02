@@ -11,7 +11,12 @@
 //   5. 第二段首帧 kind = 0（KEY）
 `timescale 1ns/1ps
 module tb_yx_resync;
-    localparam integer GAP_CYC = 120000;    // 1.2 ms @100M > 1 ms 看门狗
+    // ★ 段间隔必须 > IDLE_TMO_CYC(50 ms)：看门狗 50 ms 才有资格判"段尾"。
+    //   60 ms = 6,000,000 拍（原 1.2 ms 是 1 ms 时代的数，已随阈值同步放大）。
+    localparam integer GAP_CYC = 6000000;
+    // +PAUSE=<cyc>：段内中途停顿（验证"停顿不等于段尾"）。默认 0 = 跑两段连播用例。
+    integer pause_cyc = 0;
+    initial if (!$value$plusargs("PAUSE=%d", pause_cyc)) pause_cyc = 0;
 
     reg clk = 1'b0;
     always #5 clk = ~clk;                   // 100 MHz
@@ -36,7 +41,7 @@ module tb_yx_resync;
         end
         $fclose(sf);
         slen = i;
-        $display("RESYNC stream=%0s bytes=%0d gap=%0d cyc", path, slen, GAP_CYC);
+        $display("RESYNC stream=%0s bytes=%0d gap=%0d cyc (tmo=50ms)", path, slen, GAP_CYC);
     end
 
     // ---- DUT ----
@@ -73,13 +78,15 @@ module tb_yx_resync;
     assign out_rdy = dec_rdy;
 
     // ---- 计数 ----
-    integer n_ok = 0, n_srst = 0, n_start = 0, n_done = 0, n_err = 0;
+    integer n_ok = 0, n_srst = 0, n_start = 0, n_done = 0, n_err = 0, n_fall = 0;
     integer n_key2 = 0;
     reg ok_r = 0, err_r = 0, sr_r = 0, st_r = 0;
     always @(posedge clk) begin
         if (!rst_n) begin ok_r<=0; err_r<=0; sr_r<=0; st_r<=0; end
         else begin
-            ok_r <= hdr_ok;  if (hdr_ok && !ok_r) n_ok = n_ok + 1;
+            ok_r <= hdr_ok;
+            if (hdr_ok && !ok_r) n_ok  = n_ok  + 1;
+            if (!hdr_ok && ok_r) n_fall = n_fall + 1;   // hdr_ok 跌落 = 被当段尾
             err_r<= hdr_err; if (hdr_err&& !err_r) n_err = n_err + 1;
             sr_r <= srst;    if (srst && !sr_r) n_srst = n_srst + 1;
             st_r <= fstarted;if (fstarted && !st_r) begin
@@ -98,6 +105,12 @@ module tb_yx_resync;
             v <= 1'b1; d <= smem[0]; i = 1;
             while (!fin) begin
                 @(posedge clk);
+                // 段内中途停顿（+PAUSE）：模拟 credit 死窗期间 A 不推字节
+                if ((pause_cyc > 0) && (i == slen/2)) begin
+                    v <= 1'b0;
+                    repeat (pause_cyc) @(posedge clk);
+                    v <= 1'b1;
+                end
                 if (rdy) begin
                     if (i >= slen) begin v <= 1'b0; i = 0; fin = 1'b1; end
                     else begin d <= smem[i]; i = i + 1; end
@@ -110,17 +123,28 @@ module tb_yx_resync;
     initial begin : feed
         wait (rst_n === 1'b1);
         repeat (20) @(posedge clk);
-        feed_seg;                              // 段 1
-        repeat (GAP_CYC) @(posedge clk);       // 段间静默
-        feed_seg;                              // 段 2
+        if (pause_cyc > 0) begin
+            feed_seg;                          // 单段 + 中途停顿
+        end else begin
+            feed_seg;                          // 段 1
+            repeat (GAP_CYC) @(posedge clk);   // 段间静默
+            feed_seg;                          // 段 2
+        end
         // 收尾：等 ixdec 把末帧补丁排空（末 DELTA 有 ~5.6k 个 changed 块）
         repeat (40000) @(posedge clk);
 
-        $display("RESYNC ok=%0d srst=%0d start=%0d done=%0d err=%0d key2=%0d",
-                 n_ok, n_srst, n_start, n_done, n_err, n_key2);
-        if (n_ok == 2 && n_srst == 1 && n_start == 10 && n_done == 10 &&
-            n_err == 0 && n_key2 == 0) $display("TB-SUMMARY: ALL PASS");
-        else                       $display("TB-SUMMARY:     FAIL");
+        $display("RESYNC ok=%0d fall=%0d srst=%0d start=%0d done=%0d err=%0d key2=%0d pause=%0d",
+                 n_ok, n_fall, n_srst, n_start, n_done, n_err, n_key2, pause_cyc);
+        if (pause_cyc > 0) begin
+            // 单段 + 段内停顿：hdr_ok 不得跌落、无错、5 帧全解
+            if (n_ok == 1 && n_fall == 0 && n_start == 5 && n_done == 5 && n_err == 0)
+                $display("TB-SUMMARY: ALL PASS");
+            else $display("TB-SUMMARY:     FAIL");
+        end else begin
+            if (n_ok == 2 && n_srst == 1 && n_start == 10 && n_done == 10 &&
+                n_err == 0 && n_key2 == 0) $display("TB-SUMMARY: ALL PASS");
+            else                       $display("TB-SUMMARY:     FAIL");
+        end
         $finish;
     end
 endmodule

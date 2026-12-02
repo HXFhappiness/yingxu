@@ -17,9 +17,12 @@ module yx_b_hdr_parse #(
     parameter W      = 1280,
     parameter H      = 720,
     parameter CBSIZE = 1024,
-    // 字节到达看门狗（拍 @100M）。1 ms = 100,000 拍；片段间隔要求 ≥2 ms，
-    // 所以 1 ms 的阈值不会误判正常的段内节流（段内最小节流远小于 1 ms）。
-    parameter integer IDLE_TMO_CYC = 100000
+    // 字节到达看门狗（拍 @100M）。50 ms = 5,000,000 拍。
+    // ★ 依据（实测）：A 侧 credit 超时是 CR_TMO_MS=10 ms，P7-a 实测 B 的最长
+    //   消费死窗在 4.11 MB/s 档约 15 ms —— 1 ms 的阈值会在**每个死窗**都误判成
+    //   段尾（bboard 实测：1 ms 档下 3 ms 停顿即 ok_fall=1/err=1/done=1）。
+    //   50 ms 同时是 10 ms 降级阈值的 5 倍、最长死窗的 3.3 倍。
+    parameter integer IDLE_TMO_CYC = 5000000
 )(
     input  wire        clk,
     input  wire        rst_n,
@@ -54,8 +57,9 @@ module yx_b_hdr_parse #(
     reg        lo_v;
     reg        f0_chk;                // 首帧 kind 字节已校验
     // ---- P7-d 重同步 ----
-    reg [19:0] idle_cnt;              // 距上一个有效字节的拍数
+    reg [22:0] idle_cnt;              // 距上一个有效字节的拍数（50ms 需 23 位）
     reg        rs_armed;              // 看门狗已触发 → 等 "YXV2" 再打 reset
+    reg        to_c;                  // 23 位比较结果（独立一级）
     reg        to_r;                  // 超时条件打一拍（缩短 st 次态锥）
 
     // 回压语义：头/码本阶段永不迟滞（写 1 字/拍 ≤ 字节率）；PASS 直通段必须
@@ -79,7 +83,8 @@ module yx_b_hdr_parse #(
             f0_chk <= 1'b0;
             book_we <= 1'b0; book_wa <= 14'd0; book_wd <= 16'd0;
             hdr_ok <= 1'b0; hdr_err <= 1'b0;
-            idle_cnt <= 20'd0; rs_armed <= 1'b0; stream_reset <= 1'b0;
+            idle_cnt <= 23'd0; rs_armed <= 1'b0; stream_reset <= 1'b0;
+            to_c     <= 1'b0;
             to_r     <= 1'b0;
         end else begin
             book_we <= 1'b0;
@@ -87,13 +92,14 @@ module yx_b_hdr_parse #(
 
             // ---- P7-d 重同步（单驱动：与主状态机同一个 always 块）----
             //   看门狗：只有"已经离开 S_MAGIC"才计时（等头时本来就空闲）
-            if (get)    idle_cnt <= 20'd0;
-            else if (idle_cnt != IDLE_TMO_CYC[19:0]) idle_cnt <= idle_cnt + 20'd1;
+            if (get)    idle_cnt <= 23'd0;
+            else if (idle_cnt != IDLE_TMO_CYC[22:0]) idle_cnt <= idle_cnt + 23'd1;
 
             //   超时条件先打一拍（to_r）：否则 `st != S_MAGIC && idle_cnt >= TMO`
             //   直接进 st 的次态锥，实测把 clk100 域 SWNS 从 +0.228 拖到 −0.344
             //   （最差路径 u_ethrx/u_bfifo → u_hdr/st_reg[2]）。
-            to_r <= (!get && (st != S_MAGIC) && (idle_cnt >= IDLE_TMO_CYC[19:0]));
+            to_c <= (idle_cnt >= IDLE_TMO_CYC[22:0]);          // 比较单独成级
+            to_r <= (!get && (st != S_MAGIC) && to_c);
             //   超时 → 回 S_MAGIC 等新片段（hdr_err 保持 sticky，不掩盖真错）
             if (to_r) begin
                 st      <= S_MAGIC;
@@ -104,8 +110,9 @@ module yx_b_hdr_parse #(
                 cb_cnt  <= 16'd0;
                 rs_armed<= 1'b1;
             end
-            //   认到新片段头 → 给 ixdec 一拍 stream_reset
-            if (rs_armed && get && (st == S_MAGIC) && (bidx == 5'd0) && (in_data == 8'h59)) begin
+            //   认到新片段头（"YXV2" 四字节全部校验通过那拍）→ 给 ixdec 一拍 stream_reset
+            //   ★ 不在"见 Y"就打：那时魔数还没校验，数据里的偶然 'Y' 会误复位
+            if (rs_armed && get && (st == S_MAGIC) && (bidx == 4'd3) && (in_data == 8'h32)) begin
                 stream_reset <= 1'b1;
                 rs_armed     <= 1'b0;
             end
