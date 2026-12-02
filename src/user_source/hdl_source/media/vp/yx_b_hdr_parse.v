@@ -16,7 +16,10 @@
 module yx_b_hdr_parse #(
     parameter W      = 1280,
     parameter H      = 720,
-    parameter CBSIZE = 1024
+    parameter CBSIZE = 1024,
+    // 字节到达看门狗（拍 @100M）。1 ms = 100,000 拍；片段间隔要求 ≥2 ms，
+    // 所以 1 ms 的阈值不会误判正常的段内节流（段内最小节流远小于 1 ms）。
+    parameter integer IDLE_TMO_CYC = 100000
 )(
     input  wire        clk,
     input  wire        rst_n,
@@ -34,7 +37,11 @@ module yx_b_hdr_parse #(
     output reg  [15:0] book_wd,
     // ---- 状态 ----
     output reg         hdr_ok,
-    output reg         hdr_err
+    output reg         hdr_err,
+    // ---- P7-d：片段重同步 ----
+    //   连续 IDLE_TMO_CYC 拍无有效字节 → 认为一段播完，回到 S_MAGIC 等新头；
+    //   之后真正认到 "YXV2" 时打一拍 stream_reset（给 ixdec 回 S_HDR0）。
+    output reg         stream_reset
 );
     localparam S_MAGIC = 3'd0, S_PARAM = 3'd1,
                S_CB    = 3'd3, S_PASS  = 3'd4, S_ERR   = 3'd5;
@@ -46,6 +53,9 @@ module yx_b_hdr_parse #(
     reg [7:0]  lo_b;
     reg        lo_v;
     reg        f0_chk;                // 首帧 kind 字节已校验
+    // ---- P7-d 重同步 ----
+    reg [19:0] idle_cnt;              // 距上一个有效字节的拍数
+    reg        rs_armed;              // 看门狗已触发 → 等 "YXV2" 再打 reset
 
     // 回压语义：头/码本阶段永不迟滞（写 1 字/拍 ≤ 字节率）；PASS 直通段必须
     // 把 out_ready 传回入口（否则 ixdec 未就绪时字节被静默丢弃、码流失步）
@@ -58,6 +68,37 @@ module yx_b_hdr_parse #(
     always @(posedge clk) begin
         if (get && dbg_cnt < 16'd12)
             $display("PARSE %0d (st=%0d): %02x", dbg_cnt, st, in_data);
+    end
+
+    // 字节到达看门狗：只有"已经离开 S_MAGIC"才计时（等头时本来就是空闲）
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            idle_cnt <= 20'd0;
+            rs_armed <= 1'b0;
+            stream_reset <= 1'b0;
+        end else begin
+            stream_reset <= 1'b0;
+            if (get)    idle_cnt <= 20'd0;
+            else if (idle_cnt != IDLE_TMO_CYC[19:0]) idle_cnt <= idle_cnt + 20'd1;
+
+            // 超时 → 回 S_MAGIC 等新片段（复位段内解析状态，含 hdr_err/hdr_ok）
+            if ((st != S_MAGIC) && (idle_cnt >= IDLE_TMO_CYC[19:0])) begin
+                st      <= S_MAGIC;
+                bidx    <= 5'd0;
+                lo_v    <= 1'b0;
+                f0_chk  <= 1'b0;
+                hdr_ok  <= 1'b0;
+                // ★ hdr_err 保持 sticky：看门狗只负责"等下个片段"，绝不掩盖
+                //   真实错误（否则坏流也能从 GATE 漏过去）。
+                cb_cnt  <= 16'd0;
+                rs_armed<= 1'b1;
+            end
+            // 真正认到新片段的头 → 给下游一拍 stream_reset
+            if (rs_armed && get && (st == S_MAGIC) && (bidx == 5'd0) && (in_data == 8'h59)) begin
+                stream_reset <= 1'b1;
+                rs_armed     <= 1'b0;
+            end
+        end
     end
 
     always @(posedge clk or negedge rst_n) begin

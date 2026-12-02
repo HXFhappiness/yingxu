@@ -29,6 +29,9 @@ module yx_vp_ixdec #(
     output wire [16:0] ix_blk,
     output wire [9:0]  ix_idx,
     input  wire        ix_rdy,
+    // P7-d：片段重同步（hdr_parse 认到新片段头时打一拍）→ 回 S_HDR0
+    //   ★ frame_no 故意**不清**：全局帧号保持单调（ixbuf/band 的 commit 连续性）
+    input  wire        stream_reset,
 
     output reg         frame_done,     // 1 clk 脉冲（skid 清空后）
     output wire        frame_key,      // 本帧 KEY
@@ -175,7 +178,18 @@ module yx_vp_ixdec #(
             frame_done <= 1'b0;
             frame_started <= 1'b0;
 
-            case (state)
+            if (stream_reset) begin
+                // 新片段：把"帧内"状态清干净，下一字节重新当帧头
+                state         <= S_HDR0;
+                kind_r        <= 1'b0;
+                changed_r     <= 24'd0;
+                blk           <= 17'd0;
+                bcnt          <= 3'd0;
+                mcnt          <= 15'd0;
+                ilo           <= 8'd0;
+                em_blk        <= 17'd0;
+                em_idx        <= 10'd0;
+            end else case (state)
             S_HDR0: if (get) begin
                 kind_r   <= stream_data[0];
                 frame_no <= frame_no + 16'd1;    // 帧号 = 已启动帧数（1 基）

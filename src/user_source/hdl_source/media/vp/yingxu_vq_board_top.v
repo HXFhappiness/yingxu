@@ -291,6 +291,8 @@ module yingxu_vq_board_top #(
     wire [13:0] hdr_book_wa;
     wire [15:0] hdr_book_wd;
     wire        hdr_ok_w, hdr_err_w;
+
+    wire        stream_reset_w;          // P7-d：片段重同步脉冲（1 拍）
     wire        ixwr_gnt_w;
     wire        ixf_dvld_w, ixf_re_w, ixf_load_w;
     wire [15:0] ixf_data_w;
@@ -372,7 +374,8 @@ module yingxu_vq_board_top #(
         .stream_valid(dec_v), .stream_data(dec_d), .stream_ready(dec_rdy_w),
         .ix_we(ix_we), .ix_blk(ix_blk), .ix_idx(ix_idx), .ix_rdy(ix_rdy_w),
         .frame_done(dec_fdone), .frame_key(), .frame_no(),
-        .frame_started(dec_fstart), .frame_kind(dec_fkind)
+        .frame_started(dec_fstart), .frame_kind(dec_fkind),
+        .stream_reset(stream_reset_w)          // P7-d：新片段头 → 回 S_HDR0
     );
 
     // ixbuf 契约：rendered_no = 渲染器"最后完成"帧号（其变更沿释放 busy[dst]）。
@@ -469,7 +472,8 @@ module yingxu_vq_board_top #(
 `endif
         .out_valid(hdr_v), .out_data(hdr_d), .out_ready(dec_rdy_w),
         .book_we(hdr_book_we), .book_wa(hdr_book_wa), .book_wd(hdr_book_wd),
-        .hdr_ok(hdr_ok_w), .hdr_err(hdr_err_w)
+        .hdr_ok(hdr_ok_w), .hdr_err(hdr_err_w),
+        .stream_reset(stream_reset_w)          // P7-d：看门狗 + 新片段头
     );
 
     yx_b_ix_seq_wr #(.AW(AW), .NB(NB)) u_ixwr (
