@@ -56,6 +56,7 @@ module yx_b_hdr_parse #(
     // ---- P7-d 重同步 ----
     reg [19:0] idle_cnt;              // 距上一个有效字节的拍数
     reg        rs_armed;              // 看门狗已触发 → 等 "YXV2" 再打 reset
+    reg        to_r;                  // 超时条件打一拍（缩短 st 次态锥）
 
     // 回压语义：头/码本阶段永不迟滞（写 1 字/拍 ≤ 字节率）；PASS 直通段必须
     // 把 out_ready 传回入口（否则 ixdec 未就绪时字节被静默丢弃、码流失步）
@@ -70,37 +71,6 @@ module yx_b_hdr_parse #(
             $display("PARSE %0d (st=%0d): %02x", dbg_cnt, st, in_data);
     end
 
-    // 字节到达看门狗：只有"已经离开 S_MAGIC"才计时（等头时本来就是空闲）
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            idle_cnt <= 20'd0;
-            rs_armed <= 1'b0;
-            stream_reset <= 1'b0;
-        end else begin
-            stream_reset <= 1'b0;
-            if (get)    idle_cnt <= 20'd0;
-            else if (idle_cnt != IDLE_TMO_CYC[19:0]) idle_cnt <= idle_cnt + 20'd1;
-
-            // 超时 → 回 S_MAGIC 等新片段（复位段内解析状态，含 hdr_err/hdr_ok）
-            if ((st != S_MAGIC) && (idle_cnt >= IDLE_TMO_CYC[19:0])) begin
-                st      <= S_MAGIC;
-                bidx    <= 5'd0;
-                lo_v    <= 1'b0;
-                f0_chk  <= 1'b0;
-                hdr_ok  <= 1'b0;
-                // ★ hdr_err 保持 sticky：看门狗只负责"等下个片段"，绝不掩盖
-                //   真实错误（否则坏流也能从 GATE 漏过去）。
-                cb_cnt  <= 16'd0;
-                rs_armed<= 1'b1;
-            end
-            // 真正认到新片段的头 → 给下游一拍 stream_reset
-            if (rs_armed && get && (st == S_MAGIC) && (bidx == 5'd0) && (in_data == 8'h59)) begin
-                stream_reset <= 1'b1;
-                rs_armed     <= 1'b0;
-            end
-        end
-    end
-
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st <= S_MAGIC; bidx <= 5'd0;
@@ -109,8 +79,36 @@ module yx_b_hdr_parse #(
             f0_chk <= 1'b0;
             book_we <= 1'b0; book_wa <= 14'd0; book_wd <= 16'd0;
             hdr_ok <= 1'b0; hdr_err <= 1'b0;
+            idle_cnt <= 20'd0; rs_armed <= 1'b0; stream_reset <= 1'b0;
+            to_r     <= 1'b0;
         end else begin
             book_we <= 1'b0;
+            stream_reset <= 1'b0;
+
+            // ---- P7-d 重同步（单驱动：与主状态机同一个 always 块）----
+            //   看门狗：只有"已经离开 S_MAGIC"才计时（等头时本来就空闲）
+            if (get)    idle_cnt <= 20'd0;
+            else if (idle_cnt != IDLE_TMO_CYC[19:0]) idle_cnt <= idle_cnt + 20'd1;
+
+            //   超时条件先打一拍（to_r）：否则 `st != S_MAGIC && idle_cnt >= TMO`
+            //   直接进 st 的次态锥，实测把 clk100 域 SWNS 从 +0.228 拖到 −0.344
+            //   （最差路径 u_ethrx/u_bfifo → u_hdr/st_reg[2]）。
+            to_r <= (!get && (st != S_MAGIC) && (idle_cnt >= IDLE_TMO_CYC[19:0]));
+            //   超时 → 回 S_MAGIC 等新片段（hdr_err 保持 sticky，不掩盖真错）
+            if (to_r) begin
+                st      <= S_MAGIC;
+                bidx    <= 5'd0;
+                lo_v    <= 1'b0;
+                f0_chk  <= 1'b0;
+                hdr_ok  <= 1'b0;
+                cb_cnt  <= 16'd0;
+                rs_armed<= 1'b1;
+            end
+            //   认到新片段头 → 给 ixdec 一拍 stream_reset
+            if (rs_armed && get && (st == S_MAGIC) && (bidx == 5'd0) && (in_data == 8'h59)) begin
+                stream_reset <= 1'b1;
+                rs_armed     <= 1'b0;
+            end
             if (book_we) book_wa <= book_wa + 14'd1;   // band 写在次拍，写完再进下一址
             if (get) begin
                 case (st)
