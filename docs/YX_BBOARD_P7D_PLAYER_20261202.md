@@ -104,11 +104,63 @@ TB-SUMMARY: ALL PASS
 ★ 教训：**RTL 仿真通过 ≠ TD 能过**。多驱动这类错误 iverilog 静默容忍，
 必须靠 TD 的 elaborate 兜住；时序也必须每次重跑 TD 才能发现（本轮 0.228 → −0.344 → +0.107）。
 
+## 4c. TD 终版（恢复魔数校验 + 输入 skid）
+
+§4b 的 **+0.107 ns 是 1 ms 看门狗版本**（§2.1 的 `IDLE_TMO_CYC=100000`）的结果；
+HEAD `08e3a32` 把阈值改为 **50 ms**（`IDLE_TMO_CYC=5,000,000`、`idle_cnt` 23 位，
+见 `STATUS_YX1.md` §2.1），比较逻辑变宽后 TD 基线回到 **−0.167 ns / 3 端点**。
+另外，更早的 **+0.115** 记录是魔数校验被误删的废数据（`STATUS_YX1.md` §4.1），
+两版都不能作为最终数。最差路径仍是 `u_ethrx/u_bfifo (BRAM) → u_hdr/st_reg[*]`。
+
+修法：`yx_b_hdr_parse` 入口加 **1 字节 skid**（弹性寄存），
+`in_ready / out_valid / out_data / f0_chk` 四处同改。状态机从此只吃 `skid_d`，
+BRAM 到 `st` 次态锥的组合路径被一级寄存器切断；头/码本阶段仍保持 1 字节/拍，
+PASS 段反压时 skid 留住当前字节。
+
+| 指标 | 修正前（`08e3a32` 基线） | 本轮终版 | 判定 |
+|---|---|---|---|
+| **SWNS** | −0.167 ns | **+0.227 ns** | ✓ ≥ +0.1 |
+| STNS | −0.303 ns | **0.000 ns** | ✓ |
+| clk100 违例端点 | 3 | **0** | ✓ |
+| RX hold 违例 | 10（−2.564 ns） | **同（−2.564 ns）** | ✓ 未新增 |
+| `#lut` | 4,892 | **4,868** | −24 |
+| `#reg` | — | **3,584** | |
+| `#bram32k` | 14/16 | **14/16** | ✓ |
+| `#IO` / `#pad` | 25 / 29 | **25 / 29** | ✓ |
+| USR-8225 | 0 | **0** | ✓ |
+
+**route 确定性（drift1/drift2）**：`out/p5td/drift1.log`（12:09:45）与
+`drift2.log`（12:13:11）是**同一网表连跑两次**；两次 SWNS −0.167 / STNS −0.303 /
+LUT 4,892 逐位相同（记录见 `STATUS_YX1.md` §3）。说明 TD 的 place/route 没有
+run-to-run 漂移，−0.167 是稳定基线，+0.227 的改善不是抽签结果。
+
 ## 5. 与 P7-c 的关系
 
 本轮**不动** credit 协议、不动 TX 通路、不动 `pll_hdmi1_4b`、不动 RX 约束。
 `p6_e2e` / `p7_credit` 的 `E2ETX t` 必须与 `8f7d862` 逐位相同（见 §6）。
 
-## 6. 回归
+## 6. 回归（2026-12-02 重编译，7/7 PASS）
 
-（待回填：p6_e2e / p7_credit / bboard_key + 其余四入口）
+顺序固定（用户指定）：`bboard_key → p6_e2e → p7_credit → bboard_sys →
+bboard_sys_eth → eth_stress → eth_rx`。全部用 `tools/sim/run_sim.ps1` 重新编译，
+汇总见 `out/sim/reg_chain.log`。
+
+| # | 入口 | 结果 | 完成时间 | 关键判据 |
+|---|---|---|---|---|
+| 1 | bboard_key | **PASS** | 12:59:11 | GATE：dec/frames=5、bands=900、golden=0、hdrerr=0、dstall=6950；ax_beats=3235351 |
+| 2 | p6_e2e | **PASS** | 13:49:40 | `E2ETX t=16494722`；GATE 全 OK；GATE-ETH ok=206/206、drop=0、bytes=297989 |
+| 3 | p7_credit | **PASS** | 14:28:53 | GATE 同 p6_e2e；credit `to=0 gaps=0 mag=0 len=0 loss=0 drop=0`；tx_sent=14077 |
+| 4 | bboard_sys | **PASS** | 14:42:16 | GATE 全 OK；ax_beats=3235351 |
+| 5 | bboard_sys_eth | **PASS** | 15:03:23 | GATE 全 OK；GATE-ETH ok=292/292、drop=0、bytes=297989 |
+| 6 | eth_stress | **PASS** | 15:11:53 | NOSTALL 判据：offered=59.30 MBps、dropped=124、delivered=164278/297989、window_rate=30.90 MBps（`GATE-ETH ... BAD` 在压力模式是信息行，判据已换成 `GATE-STRESS`） |
+| 7 | eth_rx | **PASS** | 15:12:44 | ok=290、drop=1、byte_cnt=295941，与期望一致 |
+
+**p6_e2e 基线对比**：与 12/01 有效基线（`p6_e2e_20261201_153043_sim.log`）逐项相同——
+`E2ETX t=16494722`、`ax_beats=5078551`、`ax_lines=3967`、`dstall=6950`、
+`stall2=354253/17701381`；仅 `vbl_loads` **3965 → 3966（+1）**。
+
+**vbl_loads +1 归因**：`vbl_loads` 不是帧/场计数，是 TB 对 `u_top.rd1_load_w`
+的逐拍脉冲计数（`tb/tb_yxvp_bboard.v:1253`）。skid 在段首引入固定 **1 个 clk100 拍**
+延迟，扫描读相位整体后移 1 拍；总仿真拍数不变（17,701,381）的收尾边界上，
+`rd1_load` 脉冲多命中 1 次。功能判据全部不变（frames=5 / bands=900 / golden=0 /
+GATE-ETH 206/206），不是丢帧或多帧。

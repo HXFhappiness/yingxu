@@ -12,7 +12,14 @@
 //   全错；此处校验首字节必须 0，违规置 hdr_err（TB GATE 有 phe 判据收口）。
 //   校验不吞字节——同拍直通照常（out_valid 与检查并行）。
 //
-// 回压语义：in_ready 恒 1（解析/装载永不迟滞，码本写 1 字/拍 ≤ 字节率）。
+// ★ 输入 skid（1 字节弹性寄存器，2026-12-02 时序收敛）：
+//   入口字节先寄存一拍再进状态机/直通口，切断 eth_rx bfifo (BRAM) →
+//   st 次态锥的组合路径（TD: u_bfifo → u_hdr/st_reg[*]，SWNS −0.167）。
+//   out_valid / out_data / in_ready / f0_chk 必须全部改吃寄存字节：
+//   只加输入寄存而保留当拍组合直通，会在"码本末字节 → 首帧 kind"那一拍吞字节。
+//
+// 回压语义：头/码本阶段每拍消费 1 字节，in_ready 恒 1（码本写 1 字/拍 ≤ 字节率）；
+//   PASS 段 skid 即输出寄存级，out_ready 反压时留住当前字节，in_ready 随之关闭。
 module yx_b_hdr_parse #(
     parameter W      = 1280,
     parameter H      = 720,
@@ -62,17 +69,22 @@ module yx_b_hdr_parse #(
     reg        to_c;                  // 23 位比较结果（独立一级）
     reg        to_r;                  // 超时条件打一拍（缩短 st 次态锥）
 
-    // 回压语义：头/码本阶段永不迟滞（写 1 字/拍 ≤ 字节率）；PASS 直通段必须
-    // 把 out_ready 传回入口（否则 ixdec 未就绪时字节被静默丢弃、码流失步）
-    assign in_ready = (st != S_PASS) ? 1'b1 : out_ready;
-    assign out_valid = (st == S_PASS) && in_valid;
-    assign out_data  = in_data;
-    wire get = in_valid;
+    // ---- 输入 skid（1 字节弹性寄存器）----
+    //   头/码本阶段：FSM 每拍消费一个 skid 字节，in_ready 恒 1；
+    //   PASS 段：skid 即输出寄存级，out_ready 反压时留住当前字节。
+    //   ★ 四处同源：out_valid / out_data / in_ready / f0_chk 都只能看 skid_d。
+    reg  [7:0] skid_d;
+    reg        skid_v;
+    wire skid_pop = skid_v && ((st == S_PASS) ? out_ready : 1'b1);
+    assign in_ready  = !skid_v || skid_pop;
+    assign out_valid = skid_v && (st == S_PASS);
+    assign out_data  = skid_d;
+    wire get = skid_pop;          // 本拍 FSM/输出口实际消费的字节
     reg [15:0] dbg_cnt = 16'd0;
     always @(posedge clk) dbg_cnt <= dbg_cnt + (get ? 16'd1 : 16'd0);
     always @(posedge clk) begin
         if (get && dbg_cnt < 16'd12)
-            $display("PARSE %0d (st=%0d): %02x", dbg_cnt, st, in_data);
+            $display("PARSE %0d (st=%0d): %02x", dbg_cnt, st, skid_d);
     end
 
     always @(posedge clk or negedge rst_n) begin
@@ -86,20 +98,32 @@ module yx_b_hdr_parse #(
             idle_cnt <= 23'd0; rs_armed <= 1'b0; stream_reset <= 1'b0;
             to_c     <= 1'b0;
             to_r     <= 1'b0;
+            skid_d   <= 8'd0; skid_v <= 1'b0;
         end else begin
             book_we <= 1'b0;
             stream_reset <= 1'b0;
 
+            // ---- 输入 skid 更新 ----
+            //   捕获优先：同拍可"消费旧字节 + 收下新字节"（吞吐 1 字节/拍）。
+            if (in_valid && in_ready) begin
+                skid_d <= in_data;
+                skid_v <= 1'b1;
+            end else if (skid_pop) begin
+                skid_v <= 1'b0;
+            end
+
             // ---- P7-d 重同步（单驱动：与主状态机同一个 always 块）----
             //   看门狗：只有"已经离开 S_MAGIC"才计时（等头时本来就空闲）
-            if (get)    idle_cnt <= 23'd0;
+            //   ★ 计时基准仍是入口字节"到达"(in_valid)，不是 skid 消费：否则
+            //     下游 50 ms 级反压时 skid 满载会被误判成段尾。
+            if (in_valid) idle_cnt <= 23'd0;
             else if (idle_cnt != IDLE_TMO_CYC[22:0]) idle_cnt <= idle_cnt + 23'd1;
 
             //   超时条件先打一拍（to_r）：否则 `st != S_MAGIC && idle_cnt >= TMO`
             //   直接进 st 的次态锥，实测把 clk100 域 SWNS 从 +0.228 拖到 −0.344
             //   （最差路径 u_ethrx/u_bfifo → u_hdr/st_reg[2]）。
             to_c <= (idle_cnt >= IDLE_TMO_CYC[22:0]);          // 比较单独成级
-            to_r <= (!get && (st != S_MAGIC) && to_c);
+            to_r <= (!in_valid && (st != S_MAGIC) && to_c);
             //   超时 → 回 S_MAGIC 等新片段（hdr_err 保持 sticky，不掩盖真错）
             if (to_r) begin
                 st      <= S_MAGIC;
@@ -112,7 +136,7 @@ module yx_b_hdr_parse #(
             end
             //   认到新片段头（"YXV2" 四字节全部校验通过那拍）→ 给 ixdec 一拍 stream_reset
             //   ★ 不在"见 Y"就打：那时魔数还没校验，数据里的偶然 'Y' 会误复位
-            if (rs_armed && get && (st == S_MAGIC) && (bidx == 4'd3) && (in_data == 8'h32)) begin
+            if (rs_armed && get && (st == S_MAGIC) && (bidx == 4'd3) && (skid_d == 8'h32)) begin
                 stream_reset <= 1'b1;
                 rs_armed     <= 1'b0;
             end
@@ -120,10 +144,10 @@ module yx_b_hdr_parse #(
             if (get) begin
                 case (st)
                 S_MAGIC: begin
-                    if ((bidx == 0 && in_data != 8'h59) ||
-                        (bidx == 1 && in_data != 8'h58) ||
-                        (bidx == 2 && in_data != 8'h56) ||
-                        (bidx == 3 && in_data != 8'h32)) begin
+                    if ((bidx == 0 && skid_d != 8'h59) ||
+                        (bidx == 1 && skid_d != 8'h58) ||
+                        (bidx == 2 && skid_d != 8'h56) ||
+                        (bidx == 3 && skid_d != 8'h32)) begin
                         hdr_err <= 1'b1; st <= S_ERR;
                     end
                     bidx <= bidx + 5'd1;
@@ -131,14 +155,14 @@ module yx_b_hdr_parse #(
                 end
                 S_PARAM: begin
                     case (bidx)
-                    5'd7:  w_r[7:0]   <= in_data;
-                    5'd8:  w_r[15:8]  <= in_data;
-                    5'd9:  h_r[7:0]   <= in_data;
-                    5'd10: h_r[15:8]  <= in_data;
-                    5'd12: nf_r[7:0]  <= in_data;
-                    5'd13: nf_r[15:8] <= in_data;
-                    5'd14: cb_r[7:0]  <= in_data;
-                    5'd15: cb_r[15:8] <= in_data;
+                    5'd7:  w_r[7:0]   <= skid_d;
+                    5'd8:  w_r[15:8]  <= skid_d;
+                    5'd9:  h_r[7:0]   <= skid_d;
+                    5'd10: h_r[15:8]  <= skid_d;
+                    5'd12: nf_r[7:0]  <= skid_d;
+                    5'd13: nf_r[15:8] <= skid_d;
+                    5'd14: cb_r[7:0]  <= skid_d;
+                    5'd15: cb_r[15:8] <= skid_d;
                     default: ;
                     endcase
                     // ★ 校验并入末字节拍（不占独立状态——独立状态会吞一个字节）
@@ -155,11 +179,11 @@ module yx_b_hdr_parse #(
                 end
                 S_CB: begin
                     if (!lo_v) begin
-                        lo_b  <= in_data;
+                        lo_b  <= skid_d;
                         lo_v  <= 1'b1;
                     end else begin
                         book_we <= 1'b1;
-                        book_wd <= {in_data, lo_b};
+                        book_wd <= {skid_d, lo_b};
                         cb_cnt  <= cb_cnt + 16'd1;
                         lo_v    <= 1'b0;
                         // ★ book_wa 在 book_we 拍后自增：band 的写晚一拍，
@@ -175,10 +199,10 @@ module yx_b_hdr_parse #(
                     //   不吞字节——同拍直通照常，违规仅置 hdr_err 由 GATE 收口。
                     if (!f0_chk) begin
                         f0_chk <= 1'b1;
-                        if (in_data != 8'h00) begin
+                        if (skid_d != 8'h00) begin
                             hdr_err <= 1'b1;
                             if (hdr_err == 1'b0)
-                                $display("HDRPARSE-ERR: first frame kind=%02h (want 00=KEY)", in_data);
+                                $display("HDRPARSE-ERR: first frame kind=%02h (want 00=KEY)", skid_d);
                             st <= S_ERR;
                         end
                     end
