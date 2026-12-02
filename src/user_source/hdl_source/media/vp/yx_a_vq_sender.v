@@ -197,6 +197,10 @@ module yx_a_vq_sender #(
 
     reg  [16:0] nb2;             // NB×2
     reg  [13:0] mb;              // ceil(NB/8)
+    // P7-e：period 计算两级流水（125M 域 TD 收敛）
+    reg  [16:0] body_len_r;
+    reg  [31:0] frh_prod_r;
+    reg  [1:0]  period_pend;
 
     wire [31:0] nb32 = ({16'd0, w_hi, w_lo} >> 2) * ({16'd0, h_hi, h_lo} >> 2);
 
@@ -206,29 +210,6 @@ module yx_a_vq_sender #(
     reg  [31:0] acc;
     reg         pace_tick;
     wire        paced = (ps == PS_PRO) || (ps == PS_BODY);
-
-    always @(posedge clk125 or posedge rst_p) begin
-        if (rst_p) begin
-            acc       <= 32'd0;
-            pace_tick <= 1'b0;
-        end else if (paced && !flush_req) begin
-            if (acc >= period) begin
-                acc       <= acc - period;
-                pace_tick <= 1'b1;
-            end else begin
-                acc       <= acc + win_total;
-                pace_tick <= 1'b0;
-            end
-        end else begin
-            // ★ flush 等待期必须**冻结**（不丢拍）：窗口把 win_total 字节摊在
-            //   period 拍里，是按拍数定的预算。若冻结期继续走 acc，每拍都会
-            //   消费一个 tick 而没有对应的 push，窗口收尾时 win_last 永远凑不齐
-            //   → 死锁（p6_e2e 实测过同类问题：tx_en_pulse 丢在包间隔里）。
-            //   acc 保持不动，flush 结束后从断点续跑，字节数一个不少。
-            pace_tick <= 1'b0;
-        end
-    end
-
     // =========================================================================
     // 2) 分片 FIFO（先声明，供 push 条件使用）
     // =========================================================================
@@ -309,6 +290,42 @@ module yx_a_vq_sender #(
 
     wire win_last = push_byte && paced && ((win_sent + 32'd1) >= win_total);
 
+    // ★ 窗口边界清 Bresenham 累加器（单驱动重构，2026-12-02 P7-e）：
+    //   原实现由解析状态机在 4 处直接写 acc，与本 always 块构成多驱动
+    //   （iverilog 后者覆盖所以仿真过，TD 报 HDL-8007）。这里把 4 个条件
+    //   合成一根 wire，acc 只在本节一个 always 块里赋值；pace_tick 的时序
+    //   保持原样（边界拍仍按原 Bresenham 结果产生）。
+    wire        acc_clr =
+        (ps == PS_FH0  && push_byte && (hcnt == 5'd19)) ||
+        (ps == PS_PRO  && win_last) ||
+        (ps == PS_FRH  && push_byte && (fcnt == 3'd4)) ||
+        (ps == PS_BODY && win_last);
+
+    always @(posedge clk125 or posedge rst_p) begin
+        if (rst_p) begin
+            acc       <= 32'd0;
+            pace_tick <= 1'b0;
+        end else if (paced && !flush_req) begin
+            if (acc >= period) begin
+                acc       <= acc_clr ? 32'd0 : (acc - period);
+                pace_tick <= 1'b1;
+            end else begin
+                acc       <= acc_clr ? 32'd0 : (acc + win_total);
+                pace_tick <= 1'b0;
+            end
+        end else begin
+            // ★ flush 等待期必须**冻结**（不丢拍）：窗口把 win_total 字节摊在
+            //   period 拍里，是按拍数定的预算。若冻结期继续走 acc，每拍都会
+            //   消费一个 tick 而没有对应的 push，窗口收尾时 win_last 永远凑不齐
+            //   → 死锁（p6_e2e 实测过同类问题：tx_en_pulse 丢在包间隔里）。
+            //   acc 保持不动，flush 结束后从断点续跑，字节数一个不少。
+            //   窗口边界（acc_clr）例外：清零由本节统一执行。
+            acc       <= acc_clr ? 32'd0 : acc;
+            pace_tick <= 1'b0;
+        end
+    end
+
+
     // flush 置位条件（窗口收尾 / 流截断兜底），供单驱动点使用
     wire flush_set = win_last || (paced && src_idle_flush && !src_valid);
 
@@ -330,6 +347,12 @@ module yx_a_vq_sender #(
                              ? ({15'd0, body_len} * DEG_DIV)
                              : ((k_b == 8'd0) ? T_KEY_CYC : T_DELTA_CYC);
 
+    // 流水终值：product 已寄存，这里只剩比较 + mux（125M 域）
+    wire [31:0] frh_period_p = (USE_CREDIT &&
+                                (frh_prod_r > ((k_b == 8'd0) ? T_KEY_CYC : T_DELTA_CYC)))
+                               ? frh_prod_r
+                               : ((k_b == 8'd0) ? T_KEY_CYC : T_DELTA_CYC);
+
     always @(posedge clk125 or posedge rst_p) begin
         if (rst_p) begin
             ps        <= PS_FH0;
@@ -345,6 +368,7 @@ module yx_a_vq_sender #(
             w_lo<=0; w_hi<=0; h_lo<=0; h_hi<=0;
             nf_lo<=0; nf_hi<=0; cb_lo<=0; cb_hi<=0;
             k_b<=0; ch0<=0; ch1<=0; ch2b<=0;
+            body_len_r<=17'd0; frh_prod_r<=32'd0; period_pend<=2'd0;
         end else begin
             // ---- 收表头字节（同时直通发出）----
             if (push_byte && (ps == PS_FH0)) begin
@@ -384,14 +408,12 @@ module yx_a_vq_sender #(
                 win_total <= {16'd0, cb_hi, cb_lo} << 5;   // cbn×32
                 period    <= pro_period;
                 win_sent  <= 32'd0;
-                acc       <= 32'd0;
                 hcnt      <= 5'd0;
                 ps        <= PS_PRO;
             end
 
             PS_PRO: if (win_last) begin
                 win_sent  <= 32'd0;
-                acc       <= 32'd0;
                 fcnt      <= 3'd0;
                 ps        <= PS_FRH;
             end
@@ -400,16 +422,17 @@ module yx_a_vq_sender #(
                 win_total <= {15'd0, body_len};
                 // ★ 按帧类型选周期：KEY（重载 + 起步死窗）用长周期，DELTA 用短周期
                 //   frh_period = 上式 + DEGRADED_KBPS 峰值上限（仅 USE_CREDIT=1）
-                period    <= frh_period;
+                //   P7-e：period 改为两级流水（body_len_r 本拍锁存，product/比较
+                //   在后续两拍完成），不再在本拍组合加载。
+                body_len_r  <= body_len;
+                period_pend <= 2'b01;
                 win_sent  <= 32'd0;
-                acc       <= 32'd0;
                 fcnt      <= 3'd0;
                 ps        <= PS_BODY;
             end
 
             PS_BODY: if (win_last) begin
                 win_sent  <= 32'd0;
-                acc       <= 32'd0;
                 nf_left   <= nf_left - 16'd1;
                 fcnt      <= 3'd0;
                 if (nf_left == 16'd1) ps <= PS_DONE;
@@ -418,6 +441,14 @@ module yx_a_vq_sender #(
 
             default: ;   // PS_DONE
             endcase
+
+            // ---- period 两级流水（P7-e 125M 收敛）----
+            //   边界（fcnt==4）只锁 body_len；下一拍乘 DEG_DIV；再下一拍比较/mux。
+            //   前两拍 PS_BODY 仍用旧 period（CREDIT 模式不走 Bresenham，无影响；
+            //   DEGRADED 只影响前两个字节的节拍，字节数/顺序不变）。
+            period_pend <= {period_pend[0], 1'b0};
+            if (period_pend[0]) frh_prod_r <= body_len_r * DEG_DIV;
+            if (period_pend[1]) period      <= frh_period_p;
 
             // 兜底：流被截断时不要在窗口里死等
             if (paced && src_idle_flush && !src_valid) begin

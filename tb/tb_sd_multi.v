@@ -76,6 +76,12 @@ module tb_sd_multi #(parameter FORCE_LEGACY = 0);
     integer throttle   = 0;
     integer corruption_done = 0;                // 只破坏第一块一次
 
+    // ---- P7-e3：文件背书的固定 LBA 卡镜像 ----
+    integer file_mode = 0, file_lba = 3000000, file_sectors = 0, flen = 0;
+    integer sf, fi_pad;
+    reg [7:0] fmem [0:1048575];
+    reg [255:0] fpath;
+
     // ---- 数据内容（与校验器共用） ----
     function [31:0] hash32;
         input [31:0] h;
@@ -93,6 +99,21 @@ module tb_sd_multi #(parameter FORCE_LEGACY = 0);
             h = lba * 32'h9E3779B1 + idx * 32'h85EBCA6B + 32'hC2B2AE35;
             h = hash32(h); h = hash32(h);
             mem_byte = h[7:0];
+        end
+    endfunction
+
+    // P7-e3：文件镜像优先；非文件 LBA 仍用哈希（既有用例不受影响）
+    function [7:0] card_byte;
+        input [27:0] lba;
+        input [15:0] idx;
+        integer fi;
+        begin
+            if (file_mode && (lba >= file_lba) &&
+                (lba < file_lba + file_sectors)) begin
+                fi = (lba - file_lba) * 512 + idx;
+                card_byte = fmem[fi];
+            end else
+                card_byte = mem_byte(lba, idx);
         end
     endfunction
 
@@ -146,7 +167,7 @@ module tb_sd_multi #(parameter FORCE_LEGACY = 0);
             tx_push(8'hFE);
             c = 16'h0000;
             for (i = 0; i < 512; i = i + 1) begin
-                d = mem_byte(lba, i[15:0]);
+                d = card_byte(lba, i[15:0]);
                 c = crc16_byte(c, d);
                 tx_push(d);
             end
@@ -363,11 +384,11 @@ module tb_sd_multi #(parameter FORCE_LEGACY = 0);
                          $time, req_no, exp_idx, stream_byte_offset);
                 all_ok = 0;
             end
-            if (stream_data !== mem_byte(chk_lba0 + (exp_idx >> 9), exp_idx % 512)) begin
+            if (stream_data !== card_byte(chk_lba0 + (exp_idx >> 9), exp_idx % 512)) begin
                 if (byte_err < 4)
                     $display("[CHK] req%0d DATA MISMATCH @%0d (lba %0d): exp=%02x got=%02x",
                              req_no, exp_idx, chk_lba0 + (exp_idx >> 9),
-                             mem_byte(chk_lba0 + (exp_idx >> 9), exp_idx % 512), stream_data);
+                             card_byte(chk_lba0 + (exp_idx >> 9), exp_idx % 512), stream_data);
                 byte_err = byte_err + 1;
             end
             exp_idx = exp_idx + 1;
@@ -415,8 +436,23 @@ module tb_sd_multi #(parameter FORCE_LEGACY = 0);
     initial begin
         if ($test$plusargs("crcerr"))     crcerr = 1;
         if ($test$plusargs("throttle"))   throttle = 1;
-        $display("=== tb_sd_multi FORCE_LEGACY=%0d crcerr=%0d throttle=%0d ===",
-                 FORCE_LEGACY, crcerr, throttle);
+        if ($value$plusargs("FILE=%s", fpath)) begin
+            file_mode = 1;
+            if (!$value$plusargs("FILE_LBA=%d", file_lba)) file_lba = 3000000;
+            sf = $fopen(fpath, "rb");
+            if (sf == 0) begin
+                $display("TB-ERR: cannot open %0s", fpath); $finish;
+            end
+            flen = $fread(fmem, sf);
+            $fclose(sf);
+            file_sectors = (flen + 511) / 512;
+            for (fi_pad = flen; fi_pad < file_sectors*512; fi_pad = fi_pad + 1)
+                fmem[fi_pad] = 8'hFF;
+            $display("=== FILE mode: %0s len=%0d sectors=%0d lba=%0d ===",
+                     fpath, flen, file_sectors, file_lba);
+        end
+        $display("=== tb_sd_multi FORCE_LEGACY=%0d crcerr=%0d throttle=%0d file=%0d ===",
+                 FORCE_LEGACY, crcerr, throttle, file_mode);
 
         repeat (10) @(posedge clk);
         rst = 0;
@@ -428,6 +464,25 @@ module tb_sd_multi #(parameter FORCE_LEGACY = 0);
             $finish;
         end
         $display("RESULT-INIT: PASS (init 全程 ≤400 kHz)");
+
+        if (file_mode) begin
+            do_read(file_lba, file_sectors[15:0]);
+            wait (done);
+            @(posedge clk);
+            $display("RESULT-FILE: len=%0d sectors=%0d exp_idx=%0d byte_err=%0d first=%0d last=%0d",
+                     flen, file_sectors, exp_idx, byte_err, exp_first_seen, exp_last_seen);
+            if (exp_idx == file_sectors*512 && byte_err == 0 && all_ok &&
+                exp_first_seen && exp_last_seen)
+                $display("RESULT-FILE: PASS (%0s @lba %0d)", fpath, file_lba);
+            else
+                $display("RESULT-FILE: FAIL");
+            if (all_ok && byte_err == 0)
+                $display("=== TB-SUMMARY: ALL PASS (file bytes=%0d checked=%0d) ===",
+                         flen, exp_idx);
+            else
+                $display("=== TB-SUMMARY: FAIL ===");
+            $finish;
+        end
 
         // 读 #1：16 扇区（探测 + CMD18 连读）
         do_read(28'd2000, 16'd16);

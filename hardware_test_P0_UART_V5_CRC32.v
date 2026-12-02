@@ -109,10 +109,10 @@ always @(posedge clk) begin
     if (!rst_n) sw4_s <= 2'b00;
     else        sw4_s <= {sw4_s[0], sw[4]};
 end
-wire music_sw4 = ~sw4_s[1];                      // SW4 ON = éŸ³ä¹
+wire music_sw4 = ~sw4_s[1];                      // SW4 ON = ÒôÀÖ
 reg  [1:0] sw6_sync;   // G6: moved up (game_sel2/music_on_w both use it)
 wire music_on_w = music_sw4 & game_mode;
-// G6: éŸ³ä¹ä½¿èƒ½ç»Ÿä¸€ç”¨è¿™ä¸€æ ¹ï¼šSW4 ON + æ¸¸æˆæ¨¡å¼ + SW5/SW6 å‡ OFFï¼ˆçº¯éŸ³ä¹ï¼Œä¸æŠ¢ SDï¼‰
+// G6: ÒôÀÖÊ¹ÄÜÍ³Ò»ÓÃÕâÒ»¸ù£ºSW4 ON + ÓÎÏ·Ä£Ê½ + SW5/SW6 ¾ù OFF£¨´¿ÒôÀÖ£¬²»ÇÀ SD£©
 wire [1:0] game_sel2 = ~sw5_s[1]   ? 2'd2 :
                            ~sw6_sync[1] ? 2'd1 : 2'd0;
     wire       cart_active = game_mode && (game_sel2 == 2'd2);
@@ -536,7 +536,7 @@ wire [15:0] wav_dbg_rate_w;     // G6diag
                     fade_shift_r <= 4'd0;
                     // Also catches a key press that arrived mid-transition: the
                     // key handler already moved img_idx, so index inequality is the
-                    // complete trigger (img_restart must NOT be driven here éˆ¥ï¿½ it is
+                    // complete trigger (img_restart must NOT be driven here â€” it is
                     // owned by the key-handler block; HDL-8007 otherwise).
                     // Gated by photo mode: in cart mode the carousel must never
                     // auto-trigger and the BMP loader would swallow the cart stream.
@@ -775,16 +775,30 @@ wire [15:0] wav_dbg_rate_w;     // G6diag
     end
 
 
+`ifdef VQ_SEND
+    wire sd_vq_hold = 1'b1;   // P7-e1: VQ build owns the SD pins
+`else
+    wire sd_vq_hold = 1'b0;
+`endif
+
     wire sd_rst = ~rst_n | !por_done | flush_active | (sd_retry_pulse != 4'd0) |
-                  (busy_kill != 4'd0);
+                  (busy_kill != 4'd0) | sd_vq_hold;
 
     // While the flush runs the card must see CS high and a clean clock, so the
     // pad drivers are taken over from the SD subsystem for those ~40 ms.
     wire sd_mosi_p, sd_sclk_p, sd_cs_n_p;
 
+`ifdef VQ_SEND
+    // P7-e1: VQ build owns the SD card; legacy SD subsystem is held in reset.
+    wire vq_sd_mosi, vq_sd_sclk, vq_sd_cs_n;
+    assign sd_mosi = vq_sd_mosi;
+    assign sd_sclk = vq_sd_sclk;
+    assign sd_cs_n = vq_sd_cs_n;
+`else
     assign sd_mosi = flush_active ? 1'b1      : sd_mosi_p;
     assign sd_sclk = flush_active ? flush_clk : sd_sclk_p;
     assign sd_cs_n = flush_active ? 1'b1      : sd_cs_n_p;
+`endif
 
     // Constant mask of valid indicator segments (one bit per image).
     yingxu_sd_integration_probe #(.CLOCK_FREQ(50_000_000), .SECTOR_COUNT(16'd5401)) U_SD_INTEGRATION (
@@ -868,7 +882,7 @@ wire [15:0] wav_dbg_rate_w;     // G6diag
         end
     end
 
-    // TEMP DIAGNOSTIC TELEMETRY (2026-10-26 SD bring-up): REMOVED 2026-10-26 éˆ¥ï¿½
+    // TEMP DIAGNOSTIC TELEMETRY (2026-10-26 SD bring-up): REMOVED 2026-10-26 â€”
     // SD init + full multi-sector read verified on board (build6/7, seeds 29/36).
     // RE-ADDED 2026-10-26: cart-mode loader stall diagnosis. Remove after G4 closes.
 // G6diag: music mode -> telemetry carries wav internals instead of cart debug
@@ -963,6 +977,55 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
     assign i2c_sclk = 1'b1;
     assign i2c_sdat = 1'bz;
 
+`ifdef VQ_SEND
+    // P7-e1: A-board VQ send link (SD + RGMII TX/RX + MDIO).
+    // Default build (no VQ_SEND) keeps the original PHY-in-reset tie-offs below.
+    wire [31:0] vq_tx_byte_cnt;
+    wire [15:0] vq_tx_pkt_cnt;
+    wire [15:0] vq_tx_frame_cnt;
+    wire [1:0]  vq_cr_mode;
+    wire        vq_cr_timeout;
+    wire        vq_phy_cfg_done, vq_phy_cfg_skip;
+    wire [15:0] vq_phy_rxcr;
+
+    yx_a_vq_top #(
+        .START_SECTOR (28'd3_000_000),
+        .SECTOR_COUNT (16'd583),   // 297,989 B -> 583 sectors (582*512=297,984)
+        .SRC_MEM      (0)
+    ) u_vq (
+        .clk50        (clk),
+        .rst_n        (rst_n),
+        .sd_mosi      (vq_sd_mosi),
+        .sd_sclk      (vq_sd_sclk),
+        .sd_cs_n      (vq_sd_cs_n),
+        .sd_miso      (sd_miso),
+        .mem_valid    (1'b0),
+        .mem_data     (8'd0),
+        .mem_ready    (),
+        .eth_rxc      (eth_rxc),
+        .eth_rxd      (eth_rxd),
+        .eth_rxdv     (eth_rxdv),
+        .eth_gtxc     (eth_gtxc),
+        .eth_txd      (eth_txd),
+        .eth_txen     (eth_txen),
+        .eth_mdc      (eth_mdc),
+        .eth_mdio     (eth_mdio),
+        .eth_rst_n    (eth_rst_n),
+        .inj_cr_update(1'b0),
+        .inj_cr_room  (16'd0),
+        .inj_cr_en    (1'b0),
+        .tx_byte_cnt  (vq_tx_byte_cnt),
+        .tx_pkt_cnt   (vq_tx_pkt_cnt),
+        .tx_frame_cnt (vq_tx_frame_cnt),
+        .cr_mode      (vq_cr_mode),
+        .cr_timeout_seen(vq_cr_timeout),
+        .phy_cfg_done (vq_phy_cfg_done),
+        .phy_cfg_skip (vq_phy_cfg_skip),
+        .phy_rxcr_r   (vq_phy_rxcr),
+        .dbg_gmii_txd (),
+        .dbg_gmii_txen()
+    );
+`else
     // Hold Ethernet PHY in reset.
     assign eth_gtxc  = 1'b0;
     assign eth_txd   = 4'd0;
@@ -970,6 +1033,7 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
     assign eth_rst_n = 1'b0;
     assign eth_mdc   = 1'bz;
     assign eth_mdio  = 1'bz;
+`endif
 
     assign camera_sclk = 1'b1;
     assign camera_sdat = 1'bz;

@@ -42,7 +42,7 @@ module sd_write_addr #(parameter mode = 0)(
     assign                              idle                      = state == IDLE;
     assign                              cnt_en                    = state == IDLE && start || state == SEND && (spi_done || cnt_full);
     assign                              spi_start                 = state == IDLE && start;
-    assign                              write_addr                = {8'h58 - mode*7,sd_addr,8'hff};
+    assign                              write_addr                = {8'h58 - mode*8'd7,sd_addr,8'hff};
     
     always@(posedge clk or posedge rst)
     begin

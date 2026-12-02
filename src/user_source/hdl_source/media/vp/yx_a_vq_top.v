@@ -1,0 +1,448 @@
+// yx_a_vq_top.v — A 板 VQ 发送链路聚合（P7-e1）
+//
+// 结构（全部在同一 125 MHz TX 域收口）：
+//
+//   SD 引脚 ─ sd_stream_reader(50M) ─┐
+//                                    ├─ yx_a_afifo(50M→125M) ─ sender.src_*
+//   仿真 mem_*（SRC_MEM=1）──────────┘
+//
+//   eth_rxc ─ rgmii_to_gmii ─ yx_a_credit_rx ─ yx_a_credit_cdc ─ sender.cr_*
+//
+//   sender.gmii_tx_* ─ gmii_to_rgmii(ODDR×3) ─ eth_gtxc/txd/txen
+//
+// 时钟：
+//   clk50  = 板载 50 MHz（SD / MDIO / 循环节拍）
+//   clk125 = pll_eth_tx_125m（50→125，VCO 1000M/DIV 8，与 B 板同参数）
+//   eth_rxc = PHY 的 RGMII RX 时钟（credit 解析域，只作 RX）
+//
+// ★ 本模块不烧录、不生成 bit；TD 只到 route + STA。
+// ★ 默认（SRC_MEM=0）SD 读卡循环：读 START_SECTOR 起 SECTOR_COUNT 个扇区，
+//   读完等 GAP_CYC（默认 100 ms @50M，= B 侧 50 ms 看门狗的 2 倍）再重读。
+//   GAP_CYC 不能小于 2×B 的 IDLE_TMO_CYC，否则 B 不会把它当新片段。
+`timescale 1ns / 1ps
+
+module yx_a_vq_top #(
+    // ---- 源 ----
+    parameter [27:0] START_SECTOR = 28'd3_000_000,
+    // ★ 297,989 B / 512 = 582.01 → 583 扇区（582×512=297,984，差 5 B；
+    //   用 582 会截掉文件末尾 5 字节，e2/e3 会抓到）
+    parameter [15:0] SECTOR_COUNT = 16'd583,
+    parameter integer GAP_CYC     = 5_000_000,      // 100 ms @ 50 MHz
+    parameter integer SRC_MEM     = 0,              // 1 = 仿真内存源（不例化 SD）
+    // ---- 数据链路身份（与 B 板 LOCAL_MAC/IP/PORT 对应）----
+    parameter [47:0] DST_MAC  = 48'h00_0a_35_02_00_01,   // B
+    parameter [31:0] DST_IP   = 32'hc0_a8_00_64,         // 192.168.0.100
+    parameter [15:0] DST_PORT = 16'd5000,
+    parameter [47:0] SRC_MAC  = 48'h00_0a_35_02_00_02,   // A 数据源
+    parameter [31:0] SRC_IP   = 32'hc0_a8_00_65,         // 192.168.0.101
+    parameter [15:0] SRC_PORT = 16'd5001,
+    // ---- credit 接收身份（B 的 yx_b_credit_tx 发往这里）----
+    parameter [47:0] CR_LOCAL_MAC  = 48'h00_0a_35_01_fe_c0,
+    parameter [31:0] CR_LOCAL_IP   = 32'hc0_a8_00_02,    // 192.168.0.2
+    parameter [15:0] CR_LOCAL_PORT = 16'd5001,
+    // ---- PHY（A 板与 B 板同为 RTL8211F，PHYAD strap 默认 1）----
+    parameter [4:0]  PHY_ADDR       = 5'd1,
+    // 100 ms @ 50 MHz；RTL8211F 复位脚要求 ≥10 ms
+    parameter integer PHY_INIT_WAIT = 5_000_000,
+    // ---- credit（仿真可覆盖；硬件用默认）----
+    parameter integer CR_TMO_MS     = 10,
+    parameter integer DEGRADED_KBPS = 2000,
+    parameter integer CR_PACE_DIV   = 10,
+    // 开环帧节流（仅 DEGRADED 用；仿真可缩小以加快用例）
+    parameter integer T_KEY_CYC     = 7200000,
+    parameter integer T_DELTA_CYC   = 1640000,
+    parameter integer PRO_CYC       = 1000000
+)(
+    input  wire        clk50,
+    input  wire        rst_n,
+
+    // ---- SD 卡（SPI 引脚；VQ_SEND 构建里由本模块独占）----
+    output wire        sd_mosi,
+    output wire        sd_sclk,
+    output wire        sd_cs_n,
+    input  wire        sd_miso,
+
+    // ---- 仿真源（SRC_MEM=1 时使用；硬件构建恒 0/悬空）----
+    input  wire        mem_valid,
+    input  wire [7:0]  mem_data,
+    output wire        mem_ready,
+
+    // ---- RGMII RX（credit）----
+    input  wire        eth_rxc,
+    input  wire [3:0]  eth_rxd,
+    input  wire        eth_rxdv,
+
+    // ---- RGMII TX（数据）----
+    output wire        eth_gtxc,
+    output wire [3:0]  eth_txd,
+    output wire        eth_txen,
+
+    // ---- PHY 控制 ----
+    output wire        eth_mdc,
+    inout  wire        eth_mdio,
+    output wire        eth_rst_n,
+
+    // ---- credit 仿真注入（SRC_MEM 测试用；硬件 inj_cr_en=0）----
+    input  wire        inj_cr_update,
+    input  wire [15:0] inj_cr_room,
+    input  wire        inj_cr_en,
+
+    // ---- 观测 ----
+    output wire [31:0] tx_byte_cnt,
+    output wire [15:0] tx_pkt_cnt,
+    output wire [15:0] tx_frame_cnt,
+    output wire [1:0]  cr_mode,
+    output wire        cr_timeout_seen,
+    output wire        phy_cfg_done,
+    output wire        phy_cfg_skip,
+    output wire [15:0] phy_rxcr_r,
+
+    // ---- 调试：sender 内部 GMII（TB 用；硬件悬空）----
+    output wire [7:0]  dbg_gmii_txd,
+    output wire        dbg_gmii_txen
+);
+
+    // =====================================================================
+    // 0) 时钟与复位
+    // =====================================================================
+    wire clk125;
+    wire pll_lock;
+    // sim 用 tb/bshims/pll_eth_tx_125m.v（125 MHz 直出）；TD 用 al_ip 真 PLL。
+    // 真 PLL 的 reset 在 B 板接 1'b0（内部上电复位），这里保持一致。
+    pll_eth_tx_125m u_pll (
+        .refclk  (clk50),
+        .reset   (1'b0),
+        .extlock (pll_lock),
+        .clk0_out(clk125)
+    );
+
+    wire rst50 = ~rst_n;
+    wire rst_p = ~rst_n | ~pll_lock;     // 125M 域高有效：板复位或 PLL 未锁
+
+    // =====================================================================
+    // 1) 源：SD 读卡循环 / 仿真内存源 → 异步 FIFO
+    // =====================================================================
+    wire [7:0] src_data;
+    wire       src_valid;
+    wire       src_ready;          // = !fifo_wr_full（SD 卡的流控）
+    wire       snd_src_ready;      // sender 的 src_ready（125M 域消费）
+    wire       sd_start;
+    wire       sd_init_done;
+    wire       sd_done;
+
+    wire       fifo_wr_en;
+    wire [7:0] fifo_wr_data;
+    wire       fifo_wr_full;
+    wire       fifo_rd_en;
+    wire [7:0] fifo_rd_data;
+    wire       fifo_rd_valid;
+    wire       fifo_rd_empty;
+
+    // 写侧：SD 域（50M）。满时由 SD reader 的 stream_ready 反压。
+    assign fifo_wr_en   = src_valid && !fifo_wr_full;
+    assign fifo_wr_data = src_data;
+    assign src_ready    = !fifo_wr_full;
+
+    // 读侧：125M 域，FWFT —— rd_valid=1 时 rd_data 就是当前字节。
+    assign fifo_rd_en = fifo_rd_valid && snd_src_ready;
+
+    yx_a_afifo #(.WIDTH(8), .AW(14), .BRAM(1)) u_afifo (
+        .wr_rst (rst50),
+        .wr_clk (clk50),
+        .wr_en  (fifo_wr_en),
+        .wr_data(fifo_wr_data),
+        .wr_full(fifo_wr_full),
+        .wr_occ (),
+        .rd_rst (rst_p),
+        .rd_clk (clk125),
+        .rd_en  (fifo_rd_en),
+        .rd_data(fifo_rd_data),
+        .rd_valid(fifo_rd_valid),
+        .rd_empty(fifo_rd_empty)
+    );
+
+    // ---- 源选择 + SD 循环 FSM ----
+    generate
+    if (SRC_MEM == 0) begin : g_sd
+        wire [7:0] sd_data_w;
+        wire       sd_valid_w;
+
+        sd_stream_reader #(
+            .CLOCK_FREQ (50_000_000)
+        ) u_sd (
+            .mosi                    (sd_mosi),
+            .sclk                    (sd_sclk),
+            .cs_n                    (sd_cs_n),
+            .miso                    (sd_miso),
+            .clk                     (clk50),
+            .rst                     (rst50),
+            .start                   (sd_start),
+            .start_sector            (START_SECTOR),
+            .sector_count            (SECTOR_COUNT),
+            .stream_data             (sd_data_w),
+            .stream_valid            (sd_valid_w),
+            .stream_ready            (src_ready),
+            .stream_first            (),
+            .stream_last             (),
+            .stream_byte_offset      (),
+            .stream_sector_addr      (),
+            .stream_sector_byte_addr (),
+            .init_done               (sd_init_done),
+            .busy                    (),
+            .done                    (sd_done),
+            .dbg_spi_clk             (),
+            .dbg_spi_div_value       (),
+            .dbg_spi_div_counter     (),
+            .dbg_ctrl_state          (),
+            .dbg_select_num          (),
+            .dbg_spi_start           (),
+            .dbg_spi_next            (),
+            .dbg_spi_done            (),
+            .dbg_init_state          (),
+            .dbg_init_response       (),
+            .dbg_spi_driver_state    (),
+            .dbg_spi_driver_count    (),
+            .dbg_read_state          (),
+            .dbg_read_spi_rec_data   (),
+            .dbg_read_addr_done      (),
+            .dbg_read_data_done      (),
+            .dbg_fast_ok             (),
+            .dbg_fast_broken         (),
+            .dbg_multi_state         (),
+            .dbg_multi_div           ()
+        );
+
+        assign src_data  = sd_data_w;
+        assign src_valid = sd_valid_w;
+
+        // 读卡循环：等 init → 打一拍 start → 等 done → 静默 GAP_CYC → 再来。
+        reg [1:0]  sd_st;
+        reg [22:0] gap_cnt;
+        reg        start_r;
+
+        always @(posedge clk50 or posedge rst50) begin
+            if (rst50) begin
+                sd_st   <= 2'd0;
+                gap_cnt <= 23'd0;
+                start_r <= 1'b0;
+            end else begin
+                case (sd_st)
+                2'd0: if (sd_init_done) begin
+                          start_r <= 1'b1;
+                          sd_st   <= 2'd1;
+                      end
+                2'd1: begin
+                          start_r <= 1'b0;
+                          sd_st   <= 2'd2;
+                      end
+                2'd2: if (sd_done) begin
+                          gap_cnt <= 23'd0;
+                          sd_st   <= 2'd3;
+                      end
+                2'd3: if (gap_cnt == GAP_CYC[22:0] - 23'd1) begin
+                          gap_cnt <= 23'd0;
+                          start_r <= 1'b1;
+                          sd_st   <= 2'd1;
+                      end else begin
+                          gap_cnt <= gap_cnt + 23'd1;
+                      end
+                default: sd_st <= 2'd0;
+                endcase
+            end
+        end
+
+        assign sd_start = start_r;
+    end else begin : g_mem
+        // 仿真：TB 直接按 50M 域 valid/ready 喂字节；不例化 SD reader。
+        assign sd_mosi     = 1'b0;
+        assign sd_sclk     = 1'b0;
+        assign sd_cs_n     = 1'b1;
+        assign src_data    = mem_data;
+        assign src_valid   = mem_valid;
+        assign sd_start    = 1'b0;
+        assign sd_init_done= 1'b1;
+        assign sd_done     = 1'b0;
+    end
+    endgenerate
+
+    assign mem_ready = (SRC_MEM != 0) ? src_ready : 1'b0;
+
+    // =====================================================================
+    // 2) 发送器（125M TX 域，credit 驱动）
+    // =====================================================================
+    wire        gmii_tx_clk;
+    wire [7:0]  gmii_txd;
+    wire        gmii_txen;
+
+    wire        cr_update_cdc;
+    wire [15:0] cr_room_cdc;
+    wire        snd_cr_update = inj_cr_en ? inj_cr_update : cr_update_cdc;
+    wire [15:0] snd_cr_room   = inj_cr_en ? inj_cr_room   : cr_room_cdc;
+
+    wire [15:0] tx_short_cnt_w;
+
+    yx_a_vq_sender #(
+        .DST_MAC  (DST_MAC),
+        .DST_IP   (DST_IP),
+        .DST_PORT (DST_PORT),
+        .SRC_MAC  (SRC_MAC),
+        .SRC_IP   (SRC_IP),
+        .SRC_PORT (SRC_PORT),
+        .USE_CREDIT (1),
+        .CR_TMO_MS (CR_TMO_MS),
+        .DEGRADED_KBPS (DEGRADED_KBPS),
+        .CR_PACE_DIV (CR_PACE_DIV),
+        .T_KEY_CYC (T_KEY_CYC),
+        .T_DELTA_CYC (T_DELTA_CYC),
+        .PRO_CYC (PRO_CYC)
+    ) u_sender (
+        .clk125         (clk125),
+        .rst_p          (rst_p),
+        .src_valid      (fifo_rd_valid),
+        .src_data       (fifo_rd_data),
+        .src_ready      (snd_src_ready),
+        .gmii_tx_clk    (gmii_tx_clk),
+        .gmii_txd       (gmii_txd),
+        .gmii_txen      (gmii_txen),
+        .tx_byte_cnt    (tx_byte_cnt),
+        .tx_pkt_cnt     (tx_pkt_cnt),
+        .tx_short_cnt   (tx_short_cnt_w),
+        .tx_frame_cnt   (tx_frame_cnt),
+        .cr_update      (snd_cr_update),
+        .cr_room        (snd_cr_room),
+        .cr_timeout_seen(cr_timeout_seen),
+        .cr_mode        (cr_mode)
+    );
+
+    // =====================================================================
+    // 3) credit 接收：RGMII RX → GMII → 解析 → CDC → sender
+    // =====================================================================
+    wire        gmii_rx_clk;
+    wire [7:0]  gmii_rxd;
+    wire        gmii_rxdv;
+    wire        gmii_rxer;
+
+    rgmii_to_gmii u_rgmii_rx (
+        .reset        (rst50),
+        .rgmii_rx_clk (eth_rxc),
+        .rgmii_rxd    (eth_rxd),
+        .rgmii_rxdv   (eth_rxdv),
+        .gmii_rx_clk  (gmii_rx_clk),
+        .gmii_rxd     (gmii_rxd),
+        .gmii_rxdv    (gmii_rxdv),
+        .gmii_rxer    (gmii_rxer)
+    );
+
+    wire        cr_update_rx;
+    wire [15:0] cr_room_rx;
+    wire [7:0]  cr_seq_rx;
+
+    yx_a_credit_rx #(
+        .LOCAL_MAC  (CR_LOCAL_MAC),
+        .LOCAL_IP   (CR_LOCAL_IP),
+        .LOCAL_PORT (CR_LOCAL_PORT)
+    ) u_cr_rx (
+        .gmii_rx_clk  (gmii_rx_clk),
+        .reset_p      (rst50),
+        .gmii_rxd     (gmii_rxd),
+        .gmii_rxdv    (gmii_rxdv),
+        .cr_update    (cr_update_rx),
+        .cr_room      (cr_room_rx),
+        .cr_seq       (cr_seq_rx),
+        .cr_pkts      (),
+        .cr_magic_errs(),
+        .cr_seq_gaps  (),
+        .cr_len_errs  ()
+    );
+
+    yx_a_credit_cdc u_cr_cdc (
+        .src_clk    (gmii_rx_clk),
+        .src_rst_p  (rst50),
+        .src_update (cr_update_rx),
+        .src_room   (cr_room_rx),
+        .src_seq    (cr_seq_rx),
+        .dst_clk    (clk125),
+        .dst_rst_p  (rst_p),
+        .dst_update (cr_update_cdc),
+        .dst_room   (cr_room_cdc),
+        .dst_seq    (),
+        .ovf_drops  (),
+        .dup_drops  ()
+    );
+
+    // =====================================================================
+    // 4) RGMII TX
+    // =====================================================================
+    gmii_to_rgmii u_gmii2rgmii (
+        .reset_n      (~rst_p),
+        .gmii_tx_clk  (gmii_tx_clk),
+        .gmii_txd     (gmii_txd),
+        .gmii_txen    (gmii_txen),
+        .gmii_txer    (1'b0),
+        .rgmii_tx_clk (eth_gtxc),
+        .rgmii_txd    (eth_txd),
+        .rgmii_txen   (eth_txen)
+    );
+
+    // =====================================================================
+    // 5) PHY：MDIO 配置（A 板 PHY 从未配过；清 RXCR bit3 是 B 板的实测根因）
+    // =====================================================================
+    wire        mdio_req;
+    wire        mdio_wr;
+    wire [4:0]  mdio_rega;
+    wire [15:0] mdio_wdata;
+    wire [15:0] mdio_rdata;
+    wire        mdio_done;
+    wire        mdio_busy;
+    wire        mdio_oe;
+    wire        mdio_o;
+
+    yx_b_mdio #(
+        .PHY_ADDR (PHY_ADDR),
+        .HALF_DIV (8'd10)             // 50 MHz / 10 / 2 = 2.5 MHz MDC
+    ) u_mdio (
+        .clk      (clk50),
+        .rst_n    (rst_n),
+        .req      (mdio_req),
+        .wr       (mdio_wr),
+        .reg_a    (mdio_rega),
+        .wdata    (mdio_wdata),
+        .rdata    (mdio_rdata),
+        .done     (mdio_done),
+        .busy     (mdio_busy),
+        .mdc      (eth_mdc),
+        .mdio_oe  (mdio_oe),
+        .mdio_o   (mdio_o),
+        .mdio_i   (eth_mdio)
+    );
+
+    yx_b_phy_init #(
+        .PHY_ADDR      (PHY_ADDR),
+        .PHY_INIT_WAIT (PHY_INIT_WAIT)
+    ) u_phyinit (
+        .clk      (clk50),
+        .rst_n    (rst_n),
+        .req      (mdio_req),
+        .wr       (mdio_wr),
+        .reg_a    (mdio_rega),
+        .wdata    (mdio_wdata),
+        .rdata    (mdio_rdata),
+        .done     (mdio_done),
+        .busy     (mdio_busy),
+        .rxcr_r   (phy_rxcr_r),
+        .cfg_done (phy_cfg_done),
+        .cfg_skip (phy_cfg_skip)
+    );
+
+    // MDIO 三态：oe=0 时释放（板上 PULLUP 拉高；读 TA/数据相位由 PHY 驱动）
+    assign eth_mdio = mdio_oe ? mdio_o : 1'bz;
+    // B 板口径：rst_n 释放即放 PHY；PHY 内部 por 负责上电复位
+    assign eth_rst_n = rst_n;
+
+    // =====================================================================
+    // 6) 调试
+    // =====================================================================
+    assign dbg_gmii_txd  = gmii_txd;
+    assign dbg_gmii_txen = gmii_txen;
+
+endmodule
