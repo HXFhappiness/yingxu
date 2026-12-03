@@ -256,6 +256,10 @@ clk6 366M +0.148；STNS 0.000。
 资源：LUT **14,696**（P7-e2 11,269，**+3,427**）、bram32k 4/16、bram9k 26、
 DSP 3、IO 124。未 bitgen、未烧录。
 
+默认构建（不定义 `VQ_SEND`）：对 HEAD `5116ee6` 与当前 `hardware_test_P0_UART_V5_CRC32.v`
+做 `iverilog -E` 预处理比对，忽略空行后**逐字节相同**（新增的 key/menu/player/TFT
+逻辑全部在 `ifdef VQ_SEND` 内，无 VQ 时 A 默认构建不变）。
+
 两处 sender 拆拍的语义：
 1. `src_data_q` 只用于 PS_DONE 的 `'Y'` 检测；PS_DONE 下 AFIFO 输出保持，
    多一拍不影响重启。tbs `tb_a_sender` 9/9、`tb_a_restart` 312,776 B/4 帧
