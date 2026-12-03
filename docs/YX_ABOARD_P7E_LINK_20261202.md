@@ -187,3 +187,97 @@ TB-SUMMARY: ALL PASS (file bytes=297989 checked=298496)
    `u_cart/u_cpu` 加局部优化，不影响 VQ 功能。
 4. RGMII TX 输出延时约束（PHY TX 侧 tsetup/thold）仍缺。
 5. UI/选片/循环（P7-f）未做。
+---
+
+## 8. P7-e2（2026-12-02 晚）：125M TX 收敛 + RGMII 环回 + PHY 两档
+
+### 8.1 125M TX 逐轮收敛
+
+| 轮次 | 改动 | 125M TX SWNS | 73.3M | 最差路径（125M TX） |
+|---|---|---|---|---|
+| P7-e 基线 | 583 扇区网表 | **−2.057** | −0.164 | `mb_reg → period_reg`（4 ADDER + MULT18，10.6 ns） |
+| pr7 | `credit_go_r`（发射许可打一拍，`cr_update` 当拍作废） | **−0.950** | +0.472 | `frag_cnt[8] → frag_full → pend_frag → win_over → credit_go_r`，10 级 / 8 ADDER |
+| pr8 | `launched_shadow`（`win_used_base+launched_cnt` 寄存影子） | **−0.846** | −0.403 | `frag_rp[0] → frag_mem(DRAM) → vendor tx_data`，7 级，net 5.47 ns |
+| pr9 | `frag_head` 两读预取（预取 + 发射预装） | **−1.003** | +0.120 | `frag_rp → frag_mem → 两路数据 mux → frag_head_r`，6 级（mux 反而更深） |
+| pr10 | `frag_head` 单读地址 `rp+frag_pop` | **−0.412** | +0.043 | `win_sent → 32b cmp → src_ready → u_afifo BRAM csb`，net 3.59 ns |
+| pr11 | `src_ready` 打一拍（push_byte 与 FIFO rd_en 同源） | **−0.330** | +0.146 | `cb_lo → MULT18 → cmp → period_reg`（PRO 周期未流水） |
+| pr12 | `pro_period` 两级流水（同 `frh_period`） | **+0.146 ✓** | +0.684 | 0 违例 / 942 端点，STNS 0.000 |
+| pr14 | 发送器流重入（PS_DONE→PS_FH0）初版 | **−0.151** | +0.576 | `'Y'` 8 位比较进了 `src_ready_r` 组合锥 |
+| pr15 | `done_is_y` 打一拍（比较移出 ready 锥） | **+0.149 ✓** | +0.506 | 0 违例 / 943 端点，STNS 0.000 |
+| pr16 | `tail_ok_r` 并入 `credit_go`（段尾放行） | **−0.166** | — | 回退：尾片放行比较进了 credit 锥（报告被 pr17 覆盖） |
+| pr17 | `tail_ok_r` 移出 `credit_go`，改在 S_IDLE：`credit_go_r \|\| tail_ok_r` | **+0.103 ✓** | +0.535 | 0 违例 / 943 端点；全局 SWNS=0.103（clk2 即最差） |
+| pr18 | pr17 同版重 route（确定性复核） | **+0.103** | +0.535 | 时钟表**逐行相同**（含 clk2 R-Period 7.897 / 434 扇出） |
+
+> **最终 RTL（pr17/pr18）全局 SWNS +0.103 / STNS 0.000**；125M TX 0 违例（943 端点）。
+> pr12→pr13、pr17→pr18 两组两次 route 的时钟表逐项相同（确定性成立）。
+> `tail_ok_r` 只挂在 S_IDLE 发射条件上，不参与 `credit_go` 的握手许可，
+> 因此没有把段尾判断引入 credit 比较锥（pr16→pr17 差 0.269 ns）。
+> 资源：LUT 11,269 / bram32k 4 / DSP 3 / IO 124（pr17 route 后 `area_vq.rpt`）。
+> 73.3M 是旧卡带 CPU 边际路径，逐轮在 −0.403…+0.684 之间跳，属布局噪声；
+> 本轮**未改** `u_cart/u_cpu` 任何逻辑（按用户要求）。
+
+### 8.2 credit 记账的三处时序改写（语义不变）
+
+1. **`credit_go_r`**（pr7）：`credit_go` 打一拍后进 `S_IDLE` 发射条件；
+   `cr_update` 当拍把旧许可作废。最坏陈旧量从"一个分片 1472 B"降到 **≤1 B**；
+   `CREDIT_WIN=8192` 的余量账不变（原先覆盖在途 1472 + 准入 1488）。
+2. **`launched_shadow`**（pr8）：把 `win_used_base + launched_cnt` 寄存成影子，
+   在同样的两个事件（`cr_update` / 发射）更新，数值与原式**逐拍等价**；
+   组合锥只剩 `shadow + pend_frag` 一次加法 + 比较。
+3. **`src_ready` 打一拍**（pr11）：`push_byte` 与 AFIFO 的 `rd_en` 用同一根
+   寄存后的 ready，切断 `win_sent(32b cmp) → src_ready → BRAM csb`。
+   头/码本/帧体统一多一拍；吞吐由 `CR_PACE_DIV=10` 拍/字节决定，不受影响。
+
+`frag_head` 读寄存（pr10/pr11）的字节序列等价性：vendor 在 `TX_DATA` 每拍采
+`payload_dat_i`；读地址 `rp + frag_pop` 在 pop 拍预取 `mem[rp+1]`，非 pop 拍
+持续预装 `mem[rp]`，与原先的组合读逐字节一致（`tb_a_sender` 逐字节对拍 9/9）。
+
+### 8.3 仿真回归（本轮改动后）
+
+| 用例 | 结果 |
+|---|---|
+| `tb_a_sender`（5 帧全流逐字节 + 节拍） | **ALL PASS**（`GATE checks=9 errs=0`） |
+| `tb_a_restart`（同一条流喂两遍，重入） | **ALL PASS**（`tx_byte=312,776 / tx_frame=4`，`cr_mode=0 / cr_to=0`） |
+| `tb_a_link` CREDIT | **ALL PASS**（`LINK checks=11 errs=0`） |
+| `tb_a_link` DEGRADED（`+NOCREDIT`） | **ALL PASS**（`LINK checks=11 errs=0`） |
+| `tb_rgmii_loop`（P7-e2 任务 B） | **ALL PASS**（`exp_n=116 out=116 errs=0`） |
+| `tb_phy_init`（PHY 正常/无响应两档） | **ALL PASS** |
+| A→B 3 圈（`a_loop`，2 帧流 ×3） | **ALL PASS**（见 §8.5；`hdr_ok=3 / stream_reset=2 / frames=6`） |
+| A→B 负控（`+GAP_CYC=20000`） | **FAIL 符合预期**（`hdr_ok=1 / rst=0`；传输 322 包零丢） |
+| `run_sim.ps1` 7 入口回归（2026-12-03 06:39–08:28，串行） | **7/7 ALL PASS**（bboard_key / p6_e2e / p7_credit / bboard_sys / bboard_sys_eth / eth_stress / eth_rx） |
+
+`tb_rgmii_loop`：GMII 125M → `gmii_to_rgmii`（ODDR×3）→ TB 把 RXC 移相 2 ns
+→ `rgmii_to_gmii` → GMII 逐字节比对。图案：4×00、4×FF、`55 AA 12 34`、
+`DE AD BE EF`、32 B 递增、64 B LFSR、背靠背 1 B 包；源在 **negedge** 驱动
+（ODDR 的 d0/d1 同沿捕获）。厂商两个 RGMII 文件一行未改。
+
+`tb_phy_init` 两档：PHY 正常响应 → `cfg_done=1 / cfg_skip=0 / RXCR bit3 清零`；
+PHY 无响应（`0xffff`）→ `cfg_done=1 / cfg_skip=1 / rxcr_r=0xffff`。
+A 顶层参数 `PHY_ADDR=1`、`HALF_DIV=10`（50 MHz → 2.5 MHz MDC）、
+`PHY_INIT_WAIT=5,000,000`（100 ms），与 B 板同流程。
+
+### 8.4 p7_credit 六档（最终 RTL）
+
+同一 vvp（`p7_credit_20261203_015723.vvp`）、同一 5 帧 720p 流、同一金标
+（`out/goldens/vp_720_5f`，`+GOLDEN_IDX/+GOLDEN_FB` 必带，否则 `gidx_on=0`
+时 golden 判据是空判）、`WD=18000000`，只变 plusarg：
+
+| # | 用例 | 判别点（实测） | `E2ETX t` | `drop` | 判定 |
+|---|---|---|---|---|---|
+| 1 | 默认（不钳位） | `a_base=0`，满速 | 4,920,750 | 0 | **ALL PASS** |
+| 2 | `+CR_CAP=0 +CR_CAP_REL=3000` | 2.5 ms：`a_base=8192 / pkt=0`；5 ms：`a_base=0 / pkt=20` | 5,179,750 | 0 | **ALL PASS** |
+| 3 | `+CR_CAP=4096` | `a_base=4096`，仍满速（4096 ≥ 2×FRAG_LEN） | 4,920,750 | 0 | **ALL PASS** |
+| 4 | `+CR_CAP=8192` | `a_base=0`，满速 | 4,920,750 | 0 | **ALL PASS** |
+| 5 | `+CR_LOSS=7` | `gaps=2010 = tx_sent(14073)/7`，速率与基线相同 | 4,920,750 | 0 | **ALL PASS** |
+| 6 | `+CR_SILENT=20000` | 2.5 ms `sil=1/mode=0`；12.5–17.5 ms `to=1/mode=1`；22.5 ms 回到 `mode=0/sil=0` | 6,707,374 | 0 | **ALL PASS** |
+
+六档共同收口：`dec_frames=5 / frames_done=5 / bands=900 / golden=0 / scan=0 /
+igold=0 / drop=0 / bytes=297989 / cpdeliv=166212 / axerr=0 / hdrerr=0`。
+六档全部带金标（`GOLDEN=0` 为真实比对结果，非空判）。新 RTL 的
+`E2ETX=4,920,750` 与 P7-e 基线逐位一致 —— 时序改写没有改变 credit 记账语义；
+`CR_SILENT=20000` 的 6,707,374 与 P7-b 的 6,708,406 差 1,032 拍（0.015%，
+`tail_ok` 段尾放行让恢复后的收尾略提前），同一量级。
+
+### 8.5 A→B 3 循环
+
+见 `docs/YX_AB_TO_B_LOOP_20261202.md`（正向 3 轮 6 帧 + `+GAP_CYC=20000` 负控）。

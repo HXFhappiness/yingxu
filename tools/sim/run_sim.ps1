@@ -49,7 +49,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'mdio', 'phy_init')]
+    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init')]
     [string]$Entry,
     [switch]$CompileOnly
 )
@@ -269,6 +269,44 @@ $Entries['p7_credit'] = @{
         'src\gmii_to_rgmii.v',
         "$BSHM\ODDR_0.v"
     )
+}
+
+# ---- 入口 5e: a_loop（P7-e2：真实 A 顶层 → B，2 帧流循环 3 次 + 负控）----
+# A 顶层 yx_a_vq_top（SRC_MEM=1）吃 2 帧截断流（f0 KEY + f1 DELTA），
+#   sender → dbg_gmii（RGMII 前最后一级 SDR 字节）→ B 的 u_ethrx，
+#   B 的 RX 时钟用 A 的 dbg_clk125（真实跨板时钟域）。
+# credit 由 TB 把 B 实时 room 注入 A（每 64 个 A clk125 一次）。
+# ★ 判据在既有 5 帧判据上追加：hdr_ok 上升 3 / stream_reset 2 / commit 1→6 单调 /
+#   cr_mode 恒 0 / cr_to=0 / frames_done=6 / drop=0 / hdr_err=0。
+# ★ GAP=2,000,000@50M=40ms：必须大于 B 的**实际段排空 ~33ms**再加 0.5ms 看门狗
+#   （只大于看门狗不够：2ms 的源侧 GAP 会在 B 排空前结束，B 输入没有空闲）。
+#   负控 +GAP_CYC=20000@50M=0.4ms < 0.5ms → 必须 FAIL。
+#   B 看门狗的 defparam 路径是 u_top.REAL_IX.u_hdr（REAL_IX generate 块内）。
+$Entries['a_loop'] = @{
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
+                 'P7_CREDIT', 'CREDIT_TX', 'A_LOOP')
+    Stream   = 'out\vp_720_2f.yxv2'
+    Golden   = $true
+    PlusArgs = @('+STREAM=out\vp_720_2f.yxv2', '+LOOPS=3',
+                 '+GAP_CYC=2000000', '+WD=20000000')
+    Sources  = $Entries['p7_credit'].Sources + @(
+        "$VP\yx_a_vq_top.v",
+        "$VP\yx_a_afifo.v"
+    )
+}
+
+# ---- 入口 5f: a_loop_small（P7-e2 调试用：320×180，3 圈 6 帧，几分钟）----
+# 判据与 a_loop 完全相同，只把分辨率降下来：单帧时间降一个数量级以上。
+# 720p 只做最终一次全量确认；调试判据（commit 基数/hdr_ok/stream_reset）先用这个。
+$Entries['a_loop_small'] = @{
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
+                 'P7_CREDIT', 'CREDIT_TX', 'A_LOOP',
+                 'YXVP_W=320', 'YXVP_H=180')
+    Stream   = 'out\vp_320x180_2f.yxv2'
+    Golden   = $true
+    PlusArgs = @('+STREAM=out\vp_320x180_2f.yxv2', '+LOOPS=3',
+                 '+GAP_CYC=2000000', '+WD=3000000')
+    Sources  = $Entries['a_loop'].Sources
 }
 
 # ---- 入口 6: mdio（Clause 22 MDIO 主机独立验收，秒级）----

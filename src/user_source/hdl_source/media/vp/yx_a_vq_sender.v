@@ -201,6 +201,10 @@ module yx_a_vq_sender #(
     reg  [16:0] body_len_r;
     reg  [31:0] frh_prod_r;
     reg  [1:0]  period_pend;
+    // P7-e2：PRO（码本）周期也两级流水：cb→total_r→prod_r→compare/mux→period
+    reg  [31:0] pro_total_r;
+    reg  [31:0] pro_prod_r;
+    reg  [1:0]  pro_pend;
 
     wire [31:0] nb32 = ({16'd0, w_hi, w_lo} >> 2) * ({16'd0, h_hi, h_lo} >> 2);
 
@@ -285,8 +289,34 @@ module yx_a_vq_sender #(
     assign      cr_mode     = mode;
 
     wire win_go    = paced && (use_cr_pace ? cr_pace_tick : pace_tick) && (win_sent < win_total);
-    wire push_byte = src_valid && frag_room && (pass_thru || win_go);
-    assign src_ready = frag_room && (pass_thru || win_go);
+    // ★ P7-e2：流循环重入。A 板 SD 读完一段 → GAP → 重读同一段，sender 的
+    //   解析器此时已在 PS_DONE；原实现 src_ready 恒 0，第二段第一个字节就进不来
+    //   （A_LOOP 2×2 实测 a_pkt 停在 108、B 侧无 stream_reset）。
+    //   在 PS_DONE 看到新段首字节 'Y'（0x59）→ 放行这一字节并回 PS_FH0；
+    //   hcnt 置 1（'Y' 已作为第 0 字节），后续 19 字节照常走 H0 的表头路径。
+    //   只认 'Y' 是为了不把上一段的残余/垃圾当新段；完整 "YXV2" 由 B 的
+    //   hdr_parse 校验，sender 这里只负责重新开始解析。
+    //   ★ 'Y' 检测单独打一拍（done_is_y），不要把 src_data 的 8 位比较塞进
+    //     src_ready_r 的组合锥（pr14 实测该比较让 125M TX 从 +0.146 掉到 −0.151）。
+    //     PS_DONE 下 src_data 由 AFIFO 保持稳定，打一拍不影响功能。
+    reg done_is_y;
+    always @(posedge clk125 or posedge rst_p) begin
+        if (rst_p) done_is_y <= 1'b0;
+        else       done_is_y <= (src_data == 8'h59);
+    end
+    wire restart_hdr = (ps == PS_DONE) && !flush_req && src_valid && done_is_y;
+    // ★ P7-e2：src_ready 打一拍，切断 `win_sent → 32 位比较 → AFIFO csb`
+    //   （pr10 最差 −0.412，端点就是 u_afifo 的 BRAM csb）。
+    //   push_byte 与 AFIFO 的 rd_en 必须用**同一根**寄存后的 ready，
+    //   否则解析器与 FIFO 差一拍（会读错字节）。头/码本/帧体统一多一拍，
+    //   吞吐由节拍（CR_PACE_DIV=10 拍/字节）决定，不受影响。
+    reg src_ready_r;
+    always @(posedge clk125 or posedge rst_p) begin
+        if (rst_p) src_ready_r <= 1'b0;
+        else       src_ready_r <= frag_room && (pass_thru || win_go || restart_hdr);
+    end
+    assign src_ready = src_ready_r;
+    wire push_byte = src_valid && src_ready_r;
 
     wire win_last = push_byte && paced && ((win_sent + 32'd1) >= win_total);
 
@@ -339,8 +369,9 @@ module yx_a_vq_sender #(
 
     // ---- DEGRADED 峰值限速（只作用于 USE_CREDIT=1；开环路径逐位不变）----
     wire [31:0] pro_total  = {16'd0, cb_hi, cb_lo} << 5;         // = 新 win_total
-    wire [31:0] pro_period = (USE_CREDIT && (pro_total * DEG_DIV > PRO_CYC))
-                             ? (pro_total * DEG_DIV) : PRO_CYC;
+    // ★ P7-e2：pro_period 不再组合计算（cb_lo → MULT18 → cmp → period 是
+    //   pr11 的 −0.330 路径），改为 pro_total_r → pro_prod_r → compare/mux
+    //   两级流水（见状态机末尾）。pro_total 仍保留给 win_total 与流水首级。
     wire [31:0] frh_period = (USE_CREDIT &&
                               ({15'd0, body_len} * DEG_DIV >
                                ((k_b == 8'd0) ? T_KEY_CYC : T_DELTA_CYC)))
@@ -369,7 +400,14 @@ module yx_a_vq_sender #(
             nf_lo<=0; nf_hi<=0; cb_lo<=0; cb_hi<=0;
             k_b<=0; ch0<=0; ch1<=0; ch2b<=0;
             body_len_r<=17'd0; frh_prod_r<=32'd0; period_pend<=2'd0;
+            pro_total_r<=32'd0; pro_prod_r<=32'd0; pro_pend<=2'd0;
+            period<=PRO_CYC;
         end else begin
+            // ★ period_pend 的移位必须放在本 always 块**最前面**：
+            //   它在 PS_FRH 分支（case 内）之后写会覆盖 2'b01，导致 period 永不加载。
+            period_pend <= {period_pend[0], 1'b0};
+            pro_pend    <= {pro_pend[0], 1'b0};
+
             // ---- 收表头字节（同时直通发出）----
             if (push_byte && (ps == PS_FH0)) begin
                 case (hcnt)
@@ -406,7 +444,8 @@ module yx_a_vq_sender #(
                 mb        <= (nb32[15:0] + 16'd7) >> 3;
                 nf_left   <= {nf_hi, nf_lo};
                 win_total <= {16'd0, cb_hi, cb_lo} << 5;   // cbn×32
-                period    <= pro_period;
+                pro_total_r <= pro_total;
+                pro_pend    <= 2'b01;
                 win_sent  <= 32'd0;
                 hcnt      <= 5'd0;
                 ps        <= PS_PRO;
@@ -439,16 +478,28 @@ module yx_a_vq_sender #(
                 else                  ps <= PS_FRH;
             end
 
-            default: ;   // PS_DONE
+            PS_DONE: if (push_byte) begin
+                // restart_hdr 已保证本拍只可能是新段首字节 'Y'；把它当作
+                // 表头第 0 字节（hcnt=1），下一拍起走正常 PS_FH0 路径。
+                ps       <= PS_FH0;
+                hcnt     <= 5'd1;
+                fcnt     <= 3'd0;
+                win_sent <= 32'd0;
+            end
+            default: ;
             endcase
 
             // ---- period 两级流水（P7-e 125M 收敛）----
             //   边界（fcnt==4）只锁 body_len；下一拍乘 DEG_DIV；再下一拍比较/mux。
             //   前两拍 PS_BODY 仍用旧 period（CREDIT 模式不走 Bresenham，无影响；
             //   DEGRADED 只影响前两个字节的节拍，字节数/顺序不变）。
-            period_pend <= {period_pend[0], 1'b0};
             if (period_pend[0]) frh_prod_r <= body_len_r * DEG_DIV;
             if (period_pend[1]) period      <= frh_period_p;
+            //   码本周期同构：header 末拍锁 total，次拍乘，再次拍比较/mux。
+            //   period 复位为 PRO_CYC，流水两拍内不会误发字节。
+            if (pro_pend[0]) pro_prod_r <= pro_total_r * DEG_DIV;
+            if (pro_pend[1]) period <= (USE_CREDIT && (pro_prod_r > PRO_CYC))
+                                        ? pro_prod_r : PRO_CYC;
 
             // 兜底：流被截断时不要在窗口里死等
             if (paced && src_idle_flush && !src_valid) begin
@@ -517,17 +568,47 @@ module yx_a_vq_sender #(
     //   cr_update 到来时用 B 的实测 room 重算基座并清零发射计数，自校准。
     reg [15:0] win_used_base;            // cr_update 时 B 的 FIFO 占用（DEPTH-room）
     reg [15:0] launched_cnt;             // cr_update 后 A 发射的字节数
+    // ★ P7-e2：win_used_base + launched_cnt 的寄存影子（= 当前占用估计）。
+    //   原式 `base + launched + pend` 把两个寄存量的 16 位加法也放进
+    //   frag_cnt→win_over→credit_go_r 的组合锥（TD 10 级 / 8 ADDER，−0.950）。
+    //   影子在同样的两个事件（cr_update / 发射）更新，数值**逐拍等价**：
+    //     复位=0；cr_update=base'+1472；发射 += pend_frag。
+    //   这样组合锥只剩 `shadow + pend_frag` 一次加法 + 比较。
+    reg [15:0] launched_shadow;
     reg [15:0] cr_room_cur;              // 采样到的 room（观测）
     reg [23:0] cr_idle_cnt;              // 距上次 credit 的拍数（21 位不够 20ms 档）
     wire [15:0] pend_frag    = frag_full ? FRAG_LEN : {4'b0, frag_cnt};
-    wire       win_over       = (win_used_base + launched_cnt + pend_frag >
+    wire       win_over       = (launched_shadow + pend_frag >
                                  CREDIT_WIN);
     wire       cr_to          = (cr_idle_cnt >= CR_TMO_CYC);
     // ★ credit_go：开环模式（USE_CREDIT=0）恒 1（行为与 P6/P7-a 完全一致）；
     //   CREDIT = B 的占用估计 + 待发片 ≤ CREDIT_WIN；DEGRADED = 恒 1（开环节流）；
     //   WAIT_FIRST = 恒 0（还没拿到 B 的任何余量信息）。
+    // ★ P7-e2：段尾放行。源已空闲（src_idle_flush）且只剩残余片时，
+//   若 B 上报的 room 装得下「残余片 + 1 个在途分片(1472)」，就允许发射，
+//   不再被 win_over 的保守窗口（base+launched+pend）卡死。
+//   A_LOOP 2×2 实测：B 等最后 143 B 完成帧，room=1993 够装 143+1472，
+//   但 win_over 拒绝 → B 无法腾 room → 死锁。正常包仍走原窗口。
+//   比较结果打一拍：tail_ok 只影响段尾，不能把 16 位比较塞进 credit_go_r 锥。
+reg tail_ok_r;
+    always @(posedge clk125 or posedge rst_p) begin
+        if (rst_p) tail_ok_r <= 1'b0;
+        else       tail_ok_r <= src_idle_flush && !frag_empty &&
+                                (cr_room_cur >= (pend_frag + 16'd1472));
+    end
     wire       credit_go     = (!USE_CREDIT) || degr_mode ||
                                (credit_mode && !win_over);
+
+    // P7-e2：发射许可打一拍，让 launched_cnt.ce 只看寄存器与 FSM 状态。
+    //   ★ cr_update 当拍作废旧许可：新 room 到达的下一拍若仍用旧 room 算出的
+    //     许可，死窗开始（room 16384→0）时最坏多发 1 个分片（1472 B）。
+    //     作废一拍后陈旧量 ≤1 B，CREDIT_WIN=8192 的余量账不变。
+    reg        credit_go_r;
+    always @(posedge clk125 or posedge rst_p) begin
+        if (rst_p)          credit_go_r <= 1'b0;
+        else if (cr_update) credit_go_r <= 1'b0;
+        else                credit_go_r <= credit_go;
+    end
 
     reg  [2:0]  st;
     reg  [7:0]  gap_cnt;
@@ -540,7 +621,22 @@ module yx_a_vq_sender #(
     // 喂字节条件：在 S_FEED 且本分片还没喂完且 FIFO 非空且厂商要字节
     wire feed_go  = (st == S_FEED) && (frag_rd < frag_bytes);
     assign frag_pop = payload_req && feed_go && !frag_empty;
-    wire [7:0] frag_head = frag_mem[frag_rp];
+    // ★ P7-e2：frag_mem 读寄存（预取一级）。
+    //   原式 `payload_dat_i = frag_mem[frag_rp]` 把 2K×8 LUTRAM 的
+    //   frag_rp[0]（fanout 520）→ DRAM → vendor 5 级 mux → tx_data 串成
+    //   8.57ns/7 级（−0.846）。改为读寄存 + 单读地址：
+    //     非 pop 拍读 mem[rp]（发射前/空闲时一直预装当前首字节），
+    //     pop 拍读 mem[rp+1]（下一拍正好是下一字节）。
+    //   字节序列不变：vendor 在 TX_DATA 每拍采 payload_dat_i，pop 同拍 rp+1。
+    //   ★ 只有**一个**读地址，不产生"预取/预装"两路数据 mux
+    //     （pr9 试过两次读再 mux，路径反而拖到 −1.003）。
+    wire [10:0] frag_rd_addr = frag_rp + (frag_pop ? 11'd1 : 11'd0);
+    reg  [7:0]  frag_head_r;
+    always @(posedge clk125 or posedge rst_p) begin
+        if (rst_p) frag_head_r <= 8'd0;
+        else       frag_head_r <= frag_mem[frag_rd_addr];
+    end
+    wire [7:0] frag_head = frag_head_r;
 
     always @(posedge clk125 or posedge rst_p) begin
         if (rst_p) begin
@@ -550,7 +646,8 @@ module yx_a_vq_sender #(
             frag_bytes  <= 16'd0;
             frag_rd     <= 16'd0;
             win_used_base<= 16'd0;
-            launched_cnt<= 16'd0;
+            launched_cnt <= 16'd0;
+            launched_shadow <= 16'd0;
             cr_room_cur <= 16'd0;
             cr_idle_cnt <= 24'd0;
             cr_timeout_seen <= 1'b0;
@@ -569,6 +666,9 @@ module yx_a_vq_sender #(
                 //   保守假设 1 个分片（1472 B）在途。余量（8192）再覆盖
                 //   往返延迟与其余量化误差。
                 launched_cnt <= 16'd1472;               // 在途：至少 1 个分片
+                // 影子同拍重建：base' + 1472（base' 与上面 win_used_base 同式）
+                launched_shadow <= ((cr_room >= CREDIT_WIN) ? 16'd0
+                                     : (CREDIT_WIN - cr_room)) + 16'd1472;
                 cr_idle_cnt  <= 24'd0;
                 // ★ 任何合法 credit（magic/长度已在 yx_a_credit_rx 校验）→ 立即回 CREDIT
                 mode         <= MODE_CREDIT;
@@ -585,12 +685,14 @@ module yx_a_vq_sender #(
             S_IDLE: begin
                 // 满片优先；否则帧/序幕末尾或源空闲后把残余发出
                 if ((frag_full || (flush_req && !frag_empty) ||
-                    (src_idle_flush && !frag_empty)) && credit_go) begin
+                    (src_idle_flush && !frag_empty)) &&
+                    (credit_go_r || tail_ok_r)) begin
                     // ★ 必须 {4'b0, frag_cnt}：frag_cnt 是 12 位，越界位选在
                     //   iverilog 下返回 X 且不告警 → FSM 永久挂死。
                     frag_bytes  <= frag_full ? FRAG_LEN : {4'b0, frag_cnt};
                     frag_rd     <= 16'd0;
                     launched_cnt <= launched_cnt + pend_frag; // 占用窗口计数
+                    launched_shadow <= launched_shadow + pend_frag;
                     st          <= S_START;
                 end
             end

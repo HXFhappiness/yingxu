@@ -75,21 +75,26 @@ module tb_a_sender;
     //   ③ DUT 的 src_data 是**当拍组合取用**（与 eth_udp_tx_gmii 的 FWFT 语义
     //      一致），所以 src_data 必须在 src_valid 拍就已就绪 —— 预取正好保证。
     reg sp_valid;
+    reg src_done;
     always @(posedge clk125) begin
         if (rst_p) begin
             sp       <= 0;
             sp_valid <= 1'b0;
+            src_done <= 1'b0;
             src_data <= 8'h00;
         end else if (!sp_valid) begin
-            sp       <= 0;
-            sp_valid <= (slen > 0);
-            src_data <= smem[0];
+            if (!src_done) begin
+                sp       <= 0;
+                sp_valid <= (slen > 0);
+                src_data <= smem[0];
+            end
         end else if (src_ready) begin
             if (sp + 1 < slen) begin
                 sp       <= sp + 1;
                 src_data <= smem[sp + 1];
             end else begin
                 sp_valid <= 1'b0;
+                src_done <= 1'b1;
             end
         end
     end

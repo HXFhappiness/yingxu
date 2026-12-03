@@ -177,6 +177,18 @@ module tb_yxvp_bboard;
     wire [15:0] a_tx_short;
     wire [15:0] a_tx_frame;
 
+`ifdef A_LOOP
+    // ---- A_LOOP：真实 A 顶层的观测口（早声明，u_ethrx 的 GMII 时钟要用）----
+    wire        a_loop_clk125;
+    wire [7:0]  a_loop_txd;
+    wire        a_loop_txen;
+    wire [31:0] a_loop_tx_byte;
+    wire [15:0] a_loop_tx_pkt;
+    wire [15:0] a_loop_tx_frame;
+    wire [1:0]  a_loop_cr_mode;
+    wire        a_loop_cr_timeout;
+`endif
+
     // ★ P7-a 帧锁存节流常数（推导见 yx_a_vq_sender.v 文件头，按帧类型分周期）：
     //   16KB FIFO 的丢包阈值 ≈17,700B；实测死窗**不是常数**——它是 B 的帧边界
     //   串行化（ixdec 吃完上一帧后要完成解码+提交才肯吃下一帧），跑得越快越长：
@@ -187,6 +199,9 @@ module tb_yxvp_bboard;
     localparam integer P6_T_DELTA_CYC =  1640000;   // 13.1 ms
     localparam integer P6_PRO_CYC     =  1000000;   // 8 ms
 
+    // ★ P7-e2 A_LOOP：u_asender 由**真实的 yx_a_vq_top**（含 SD→AFIFO→sender、
+//   credit RX/CDC、RGMII TX、PHY）替代；本 TB 只喂源内存和 125M 观测口。
+`ifndef A_LOOP
     yx_a_vq_sender #(
         .DST_MAC      (ETH_LOCAL_MAC),      // 必须与 B 的过滤条件一致
         .DST_IP       (ETH_LOCAL_IP),
@@ -220,16 +235,33 @@ module tb_yxvp_bboard;
         ,.cr_mode         (a_cr_mode)
 `endif
     );
+`else
+    // A_LOOP：A 顶层的计数器即传输层判据来源；short 计数在 A 顶层内部
+    assign a_tx_byte  = a_loop_tx_byte;
+    assign a_tx_pkt   = a_loop_tx_pkt;
+    assign a_tx_short = 16'd0;
+    assign a_tx_frame = a_loop_tx_frame;
+    assign a_cr_mode    = a_loop_cr_mode;
+    assign a_cr_timeout = a_loop_cr_timeout;
+`endif
 
     // GMII 直连：发送器的 txd/txen 即 B 侧 PHY 输入（P6 规格：GMII 直连）
     // ★ 曾试过插一级 negedge 寄存器模拟 PHY 的半拍转发延迟 —— 实测 MACPV
     //   逐字节不变（本仿真的两域同源，半拍不改变采样结果），故不保留。
+`ifdef A_LOOP
+    // A_LOOP：B 的 GMII RX 直接采 A 顶层 sender 的 GMII 输出（RGMII 之外的最后一级），
+    //   时钟用 A 的 dbg_clk125（A 自有 PLL 125M），验证真正的跨板时钟域。
+    assign gmii_rxd  = a_loop_txd;
+    assign gmii_rxdv = a_loop_txen;
+`else
     assign gmii_rxd  = a_gmii_txd;
     assign gmii_rxdv = a_gmii_txen;
+`endif
 
     // ---- P6 线上探针：A 实际发出的前 48 个字节（含前导码/SFD）----
     // 目的：把"A 发错"与"B 收错"分开。源文件首 4 字节应为 59 58 56 32，
     // 在线上应出现在 preamble(7×55)+SFD(d5) 之后。
+`ifndef A_LOOP
     integer wire_b = 0;
     always @(posedge gmii_clk) begin
         if (a_gmii_txen && rst_n) begin
@@ -240,6 +272,7 @@ module tb_yxvp_bboard;
             wire_b = wire_b + 1;
         end
     end
+`endif
 
     // ---- P6 收侧探针：厂商 RX 核自己吐出的 payload 字节 ----
     // 与 WIRE 对齐比较：WIRE[50] 应 == MACPV[0]。若不等，问题在厂商核；
@@ -289,13 +322,21 @@ module tb_yxvp_bboard;
     assign s_valid = eth_sv;
     assign s_data  = eth_sd;
 
+`ifdef A_LOOP
+    // ★ A_LOOP：B 的以太网 RX 用 A 顶层的 125M（dbg_clk125）采样，而不是 TB 的
+    //   gmii_clk —— 这才是板上"A 自有 PLL → RGMII TX → B PHY → B RXC"的时钟关系。
+    wire b_gmii_rx_clk = a_loop_clk125;
+`else
+    wire b_gmii_rx_clk = gmii_clk;
+`endif
+
     yx_b_eth_rx #(.USE_RGMII(0), .FIFO_AW(14)) u_ethrx (
         .clk100       (clk100),
         .rst_n        (rst_n),
         .local_mac    (ETH_LOCAL_MAC),
         .local_ip     (ETH_LOCAL_IP),
         .local_port   (ETH_LOCAL_PORT),
-        .gmii_rx_clk  (gmii_clk),
+        .gmii_rx_clk  (b_gmii_rx_clk),
         .gmii_rxd     (gmii_rxd),
         .gmii_rxdv    (gmii_rxdv),
         .rgmii_rx_clk (1'b0),
@@ -585,6 +626,169 @@ module tb_yxvp_bboard;
     );
 `endif
 
+`ifdef A_LOOP
+    // ================= P7-e2 A_LOOP：真实 A 顶层 → B =================
+    //   A 顶层（SRC_MEM=1）吃 TB 的 2 帧截断流（f0 KEY + f1 DELTA），
+    //   经 sender → dbg_gmii（RGMII 之前的 SDR 字节）→ B 的 u_ethrx。
+    //   credit：把 B 的实时 room（min(字节 FIFO, 描述符×1472)）每 64 个 A clk125
+    //   注入一次；相当于把板上 yx_b_credit_tx → PHY → A RX 这条链在 TB 里短路。
+    //   ★ 若注入 0 / 不注入：sender 10 ms 超时进 DEGRADED（开环 2 MB/s），
+    //     B 的 16 KB FIFO 在渲染死窗里会被灌爆 → drop>0。所以判据含 cr_mode=0。
+    wire        a_loop_mem_valid;
+    wire [7:0]  a_loop_mem_data;
+    wire        a_loop_mem_ready;
+    reg         a_loop_inj_update;
+    reg  [15:0] a_loop_inj_room;
+    integer     a_loop_inj_div;
+
+    wire        a_loop_eth_mdc;
+    wire        a_loop_eth_mdio;
+    pullup (a_loop_eth_mdio);       // A 板 PHY 侧上拉（无 PHY 模型 → cfg_skip）
+
+    // ★ B 侧看门狗从 5,000,000@100M（50ms）缩到 50,000@100M（0.5ms），
+    //   与 A 的 GAP 100,000@50M（2ms）配对；负控 GAP 20,000@50M（0.4ms）<
+    //   0.5ms，B 不会回 S_MAGIC → 下一轮头被当帧体 → 必须 FAIL。
+    defparam u_top.REAL_IX.u_hdr.IDLE_TMO_CYC = 50000;
+
+    yx_a_vq_top #(
+        .SRC_MEM         (1),
+        .GAP_CYC         (100000),  // SRC_MEM=1 不用；TB 自己控循环间隔
+        .PHY_ADDR        (5'd1),
+        .PHY_INIT_WAIT   (2000),    // 缩短：A_LOOP 不判 PHY
+        .CR_TMO_MS       (10),
+        .DEGRADED_KBPS   (2000),
+        // ★ A_LOOP 专用：字节节拍放到 1（硬件默认仍 10）。
+        //   目的：让 A 发送器的 ~18KB 积压在 0.15ms 内排空，
+        //   这样源侧 GAP=2ms 才能变成 B 侧 >0.5ms 的真实空闲（看门狗触发）。
+        //   credit 包级门控不变（注入每 64 拍一次，远快于 1472B/包）。
+        .CR_PACE_DIV     (1),
+        .T_KEY_CYC       (7200000),
+        .T_DELTA_CYC     (1640000),
+        .PRO_CYC         (1000000)
+    ) u_a_top (
+        .clk50        (ref_clk),
+        .rst_n        (rst_n),
+        .sd_mosi      (),
+        .sd_sclk      (),
+        .sd_cs_n      (),
+        .sd_miso      (1'b1),
+        .mem_valid    (a_loop_mem_valid),
+        .mem_data     (a_loop_mem_data),
+        .mem_ready    (a_loop_mem_ready),
+        .eth_rxc      (1'b0),
+        .eth_rxd      (4'd0),
+        .eth_rxdv     (1'b0),
+        .eth_gtxc     (),
+        .eth_txd      (),
+        .eth_txen     (),
+        .eth_mdc      (a_loop_eth_mdc),
+        .eth_mdio     (a_loop_eth_mdio),
+        .eth_rst_n    (),
+        .inj_cr_update(a_loop_inj_update),
+        .inj_cr_room  (a_loop_inj_room),
+        .inj_cr_en    (1'b1),
+        .tx_byte_cnt  (a_loop_tx_byte),
+        .tx_pkt_cnt   (a_loop_tx_pkt),
+        .tx_frame_cnt (a_loop_tx_frame),
+        .cr_mode      (a_loop_cr_mode),
+        .cr_timeout_seen(a_loop_cr_timeout),
+        .phy_cfg_done (),
+        .phy_cfg_skip (),
+        .phy_rxcr_r   (),
+        .dbg_gmii_txd (a_loop_txd),
+        .dbg_gmii_txen(a_loop_txen),
+        .dbg_clk125   (a_loop_clk125)
+    );
+
+    // credit 注入：每 64 拍 A clk125 打一拍 update；room 取 B 实时余量。
+    //   A 的 clk125 与 B 的 RX 时钟同源（本仿真都 8 ns），room 变化远慢于
+    //   64 拍，按准静态多比特 CDC 处理（TB 注入，不替代 RTL 的两相握手）。
+    always @(posedge a_loop_clk125 or negedge rst_n) begin
+        if (!rst_n) begin
+            a_loop_inj_div    <= 0;
+            a_loop_inj_update <= 1'b0;
+            a_loop_inj_room   <= 16'd0;
+        end else begin
+            a_loop_inj_div    <= a_loop_inj_div + 1;
+            a_loop_inj_update <= ((a_loop_inj_div % 64) == 63);
+            a_loop_inj_room   <= init_done ? cr_room_min : 16'd0;
+        end
+    end
+
+    // ---- 一次性停滞转储：pass 0 发完后 200k 拍看 A 发送器内部 ----
+    reg     a_loop_dbg_done = 1'b0;
+    integer a_loop_dbg_wait = 0;
+    always @(posedge a_loop_clk125) begin
+        if (!a_loop_dbg_done && (a_loop_pass == 1)) begin
+            a_loop_dbg_wait <= a_loop_dbg_wait + 1;
+            if (a_loop_dbg_wait == 200000) begin
+                a_loop_dbg_done <= 1'b1;
+                $display("ALOOP-DBG t=%0t ps=%0d st=%0d flush=%b rsthdr=%b v=%b d=%02x rdy=%b frag=%0d full=%b emp=%b shadow=%0d upd=%b room=%0d mode=%0d cgo=%b cgor=%b over=%b",
+                         $time, u_a_top.u_sender.ps, u_a_top.u_sender.st,
+                         u_a_top.u_sender.flush_req, u_a_top.u_sender.restart_hdr,
+                         u_a_top.u_sender.src_valid, u_a_top.u_sender.src_data,
+                         u_a_top.u_sender.src_ready, u_a_top.u_sender.frag_cnt,
+                         u_a_top.u_sender.frag_full, u_a_top.u_sender.frag_empty,
+                         u_a_top.u_sender.launched_shadow, u_a_top.u_sender.cr_update,
+                         u_a_top.u_sender.cr_room_cur, u_a_top.u_sender.mode,
+                         u_a_top.u_sender.credit_go, u_a_top.u_sender.credit_go_r,
+                         u_a_top.u_sender.win_over);
+            end
+        end
+    end
+
+    // ---- B 侧 hdr_parse 状态：1.8M（B 排空后）与 2.5M 各一次 ----
+    integer a_loop_bdbg_stage = 0;
+    always @(posedge clk100) begin
+        if ((a_loop_bdbg_stage == 0) && (cyc >= 1800000)) begin
+            a_loop_bdbg_stage <= 1;
+            $display("B-DBG1 t=%0t in_v=%b in_rdy=%b idle=%0d to_c=%b to_r=%b st=%0d rs=%b hdr_ok=%b skid_v=%b out_v=%b out_rdy=%b eth_sv=%b eth_rdy=%b",
+                     $time, u_top.REAL_IX.u_hdr.in_valid, u_top.REAL_IX.u_hdr.in_ready,
+                     u_top.REAL_IX.u_hdr.idle_cnt, u_top.REAL_IX.u_hdr.to_c,
+                     u_top.REAL_IX.u_hdr.to_r, u_top.REAL_IX.u_hdr.st,
+                     u_top.REAL_IX.u_hdr.rs_armed, u_top.REAL_IX.u_hdr.hdr_ok,
+                     u_top.REAL_IX.u_hdr.skid_v, u_top.REAL_IX.u_hdr.out_valid,
+                     u_top.REAL_IX.u_hdr.out_ready, u_ethrx.stream_valid, u_ethrx.stream_ready);
+        end else if ((a_loop_bdbg_stage == 1) && (cyc >= 2500000)) begin
+            a_loop_bdbg_stage <= 2;
+            $display("B-DBG2 t=%0t in_v=%b in_rdy=%b idle=%0d st=%0d rs=%b hdr_ok=%b skid_v=%b out_v=%b out_rdy=%b",
+                     $time, u_top.REAL_IX.u_hdr.in_valid, u_top.REAL_IX.u_hdr.in_ready,
+                     u_top.REAL_IX.u_hdr.idle_cnt, u_top.REAL_IX.u_hdr.st,
+                     u_top.REAL_IX.u_hdr.rs_armed, u_top.REAL_IX.u_hdr.hdr_ok,
+                     u_top.REAL_IX.u_hdr.skid_v, u_top.REAL_IX.u_hdr.out_valid,
+                     u_top.REAL_IX.u_hdr.out_ready);
+        end
+    end
+
+    // ---- 判据观测：hdr_ok 上升 3 次 / stream_reset 2 次 / commit 单调 1→6 ----
+    reg     a_loop_hdr_ok_d = 1'b0;
+    integer a_loop_hdr_ok_rises = 0;
+    integer a_loop_stream_resets = 0;
+    reg [15:0] a_loop_commit_prev = 16'hFFFF;   // B 顶层未提交前是 FFFF
+    integer a_loop_commit_nonmono = 0;
+    reg     a_loop_cr_mode_bad = 1'b0;
+    always @(posedge clk100) begin
+        if (rst_n) begin
+            a_loop_hdr_ok_d <= u_top.hdr_ok_w;
+            if (u_top.hdr_ok_w && !a_loop_hdr_ok_d)
+                a_loop_hdr_ok_rises = a_loop_hdr_ok_rises + 1;
+            if (u_top.stream_reset_w)
+                a_loop_stream_resets = a_loop_stream_resets + 1;
+            if (commit_no != a_loop_commit_prev) begin
+                // ★ 初值 16'hFFFF（未提交）→ 第一次提交不算回退
+                if ((a_loop_commit_prev != 16'hFFFF) &&
+                    (commit_no < a_loop_commit_prev))
+                    a_loop_commit_nonmono = a_loop_commit_nonmono + 1;
+                a_loop_commit_prev <= commit_no;
+            end
+        end
+    end
+    always @(posedge a_loop_clk125) begin
+        if (rst_n && (a_loop_tx_byte != 0) && (a_loop_cr_mode != 2'd0))
+            a_loop_cr_mode_bad <= 1'b1;
+    end
+`endif
+
     // 发送进程：等顶层 INIT 完成（LOAD 不落控制器 POR 窗）后按 FIFO room 节流
     //   （+NOSTALL 时**不节流**，按线速灌满，用于测饱和/丢包，见上方声明处注释）
     // ★ P6_E2E：本发生器停用——GMII 由板 A 发送器（u_asender）驱动，
@@ -616,14 +820,16 @@ module tb_yxvp_bboard;
     // ================= 断言状态 =================
     integer scan_errs = 0, frames_done = 0, bands_scanned = 0;    integer stall2_cnt = 0, total_cnt = 0;
     reg     pfinal = 1'b0;              // 最终 PASS 判据（压力模式与默认模式共用一条 TB-SUMMARY）
+    reg     paloop = 1'b1;              // A_LOOP 专属：重同步/committed/cr 状态
     integer k, ofs, expw, gotw;
+    integer want_frames, want_bands, cp_expect_v;
     integer disp_pop_prev = 0, disp_samp = 0;   // （旧显示判据遗留名，退役）
 
     // A1：scan_done 拍，帧缓冲区 vs 行缓冲半区逐字对拍（零延阻塞循环）
     // SYS 模式追加金标对拍：+GOLDEN_FB 给出时用 gen_golden.py 期望值（真实流），
     // 否则用合成流公式（KEY-only 入口）。
     integer golden_errs = 0;
-    integer frm, pe, po, expf;
+    integer frm, pe, po, expf, gfrm_l, gfi_l;
     // ---- 文件金标（真实流）----
     localparam NBW = (W/4)*(H/4);          // 每窗索引字数 = NB
     reg [255:0] gidx_path, gfb_path;
@@ -681,6 +887,11 @@ module tb_yxvp_bboard;
             //   恒为该带所在帧——渲染带 k+1 同帧推进/帧尾 frame_wait 时不变）。
             //   旧 bands_scanned/180 计数在比对滞后跨帧时与渲染帧号错位。
             frm = u_top.u_band.render_no;
+            // ★ A_LOOP：每轮重播同一段流，golden 只有 fpp 帧 → 按 fpp 回绕
+            gfrm_l = frm;
+`ifdef A_LOOP
+            gfrm_l = frm % a_loop_fpp;
+`endif
             for (k = 0; k < FB_WB; k = k + 1) begin
                 // ★ P5-P0：行缓冲已打包成 32bit 字（{奇,偶}），字地址 = 像素地址/2
                 expw = u_top.u_band.u_ln32.mem[ofs/2 + k];
@@ -689,7 +900,7 @@ module tb_yxvp_bboard;
 `ifdef BBOARD_SYS
                 if (gfb_on) begin
                     // 真实流文件金标：gen_golden.py 期望值（帧 f 渲染窗 f%2 状态）
-                    expf = gfb_mem[frm*FB_TOTAL + scan_band_no*FB_WB + k];
+                    expf = gfb_mem[gfrm_l*FB_TOTAL + scan_band_no*FB_WB + k];
                     if (gotw !== expf) begin
                         golden_errs = golden_errs + 1;
                         gerr_cnt_f[frm] = gerr_cnt_f[frm] + 1;
@@ -908,7 +1119,7 @@ module tb_yxvp_bboard;
     integer fs_frm = 0;
     integer fs_vcnt = 0;
     integer fs_ucnt = 0;
-    localparam FS_WANT_VALID = 1280*720;
+    localparam FS_WANT_VALID = W*H;
     always @(posedge u_top.pixel_clk_w) begin
         if (video_user_w) begin
             if (fs_frm > 0)
@@ -1290,21 +1501,26 @@ module tb_yxvp_bboard;
         integer loc;
         begin
             gfi = 2 * ((w == 0) ? win_wr_cnt0 : win_wr_cnt1) + w;
+            // ★ A_LOOP：写窗计数是全局的（0..5），golden 只有 fpp 帧 → 回绕
+            gfi_l = gfi;
+`ifdef A_LOOP
+            gfi_l = gfi % a_loop_fpp;
+`endif
             if (w == 0) win_wr_cnt0 = win_wr_cnt0 + 1; else win_wr_cnt1 = win_wr_cnt1 + 1;
             gwbase = w * NBW;
             loc = 0;
             for (gi = 0; gi < NBW; gi = gi + 1) begin
-                if (u_top.u_dram.sdram.mem[gwbase + gi] !== {16'h0000, gidx_mem[gfi*NBW + gi]}) begin
+                if (u_top.u_dram.sdram.mem[gwbase + gi] !== {16'h0000, gidx_mem[gfi_l*NBW + gi]}) begin
                     idx_golden_errs = idx_golden_errs + 1;
                     loc = loc + 1;
-                    if (igerr_first_i[gfi] < 0) igerr_first_i[gfi] = gi;
+                    if (igerr_first_i[gfi_l] < 0) igerr_first_i[gfi_l] = gi;
                     if (idx_golden_errs <= 8)
                         $display("IGOLDEN-ERR f=%0d w=%0d i=%0d sdram=%08h exp=%04h",
                                  gfi, w, gi, u_top.u_dram.sdram.mem[gwbase + gi],
-                                 gidx_mem[gfi*NBW + gi]);
+                                 gidx_mem[gfi_l*NBW + gi]);
                 end
             end
-            igerr_cnt_f[gfi] = igerr_cnt_f[gfi] + loc;
+            igerr_cnt_f[gfi_l] = igerr_cnt_f[gfi_l] + loc;
         end
     endtask
 
@@ -1326,6 +1542,7 @@ module tb_yxvp_bboard;
     integer hdr_cb;
 
 `ifdef P6_E2E
+`ifndef A_LOOP
     // ================= P6_E2E 源喂入：文件字节流 → 板 A 发送器 =================
     // 与 tb_a_sender 的喂法一致：握手拍预取下一字节。
     // ★ 不能用 `a_src_data_r <= smem[a_sp]` + `a_sp <= a_sp+1` 同拍 NBA：
@@ -1482,6 +1699,105 @@ module tb_yxvp_bboard;
     // ---- P6 探针③：clk125 累计计数（POLLETH 打印，外部算每字节间隔）----
     integer p6_clk125 = 0;
     always @(posedge gmii_clk) if (!rst_n) p6_clk125 <= 0; else p6_clk125 <= p6_clk125 + 1;
+`endif    // !A_LOOP
+`endif    // P6_E2E（源喂入/探针；A_LOOP 用下面的真实 A 顶层喂入）
+
+`ifdef A_LOOP
+    // ================= P7-e2 A_LOOP 源喂入：2 帧流 × LOOPS =================
+    //   A 顶层 SRC_MEM=1 的 mem_valid/data/ready 是 50M 域；每轮把
+    //   smem[0..slen) 全部喂完，等 GAP_CYC 个 50M 拍再从头开始。
+    //   ★ GAP 必须 > B 的 IDLE_TMO_CYC（本入口 defparam 成 50000@100M=0.5ms）：
+    //     100000@50M=2ms → B 看门狗回 S_MAGIC，下一轮 "YXV2" 触发 stream_reset；
+    //     20000@50M=0.4ms → 不回，下一轮头被当帧体直通 → 负控必须 FAIL。
+    integer a_loop_pass = 0;
+    integer a_loop_sp = 0;
+    reg     a_loop_valid = 1'b0;
+    reg [7:0] a_loop_data = 8'h00;
+    reg     a_loop_start = 1'b0;
+    integer a_loop_gap = 100000;
+    integer a_loop_loops = 3;
+    integer a_loop_gap_cnt = 0;
+    integer a_loop_cp_expect = 0;
+    integer a_loop_w, a_loop_h, a_loop_cb, a_loop_nb, a_loop_f0, a_loop_ch1;
+    integer a_loop_fpp, a_loop_f1, a_loop_kind1;
+
+    assign a_loop_mem_valid = a_loop_valid;
+    assign a_loop_mem_data  = a_loop_data;
+
+    initial begin : a_loop_cfg
+        if (!$value$plusargs("LOOPS=%d", a_loop_loops))   a_loop_loops = 3;
+        if (!$value$plusargs("GAP_CYC=%d", a_loop_gap))   a_loop_gap = 100000;
+        // ★ 主 initial 在同一位时间步 $fread 源文件；本块必须先等 slen 有效，
+        //   否则解析出 X（实测 cp_expect=x → pcp 永远 X → 假 FAIL）。
+        wait (slen > 0);
+        a_loop_w   = smem[7] | (smem[8] << 8);
+        a_loop_h   = smem[9] | (smem[10] << 8);
+        a_loop_cb  = smem[14] | (smem[15] << 8);
+        a_loop_nb  = (a_loop_w/4)*(a_loop_h/4);
+        a_loop_f0  = 20 + a_loop_cb*32;
+        a_loop_fpp = smem[12] | (smem[13] << 8);
+        if (a_loop_fpp <= 0) a_loop_fpp = 2;
+        // f1 可能是 DELTA（有 ch 字段）或不存在/KEY（cp 交付为 0）
+        a_loop_f1    = a_loop_f0 + 5 + 2*a_loop_nb;
+        a_loop_kind1 = (a_loop_f1 < slen) ? smem[a_loop_f1] : 8'hFF;
+        if ((a_loop_kind1 == 8'd1) && ((a_loop_f1 + 5) < slen))
+            a_loop_ch1 = smem[a_loop_f1 + 1]
+                       | (smem[a_loop_f1 + 2] << 8)
+                       | (smem[a_loop_f1 + 3] << 16);
+        else
+            a_loop_ch1 = a_loop_nb;       // 无 DELTA → 无 cp 交付
+        a_loop_cp_expect = a_loop_loops * (a_loop_nb - a_loop_ch1);
+        $display("A-LOOP cfg: slen=%0d loops=%0d fpp=%0d gap=%0d cp_expect=%0d (NB=%0d ch1=%0d kind1=%02x)",
+                 slen, a_loop_loops, a_loop_fpp, a_loop_gap, a_loop_cp_expect,
+                 a_loop_nb, a_loop_ch1, a_loop_kind1);
+        wait (init_done === 1'b1);
+        repeat (10) @(posedge ref_clk);
+        $display("A-LOOP start t=%0t", $time);
+        a_loop_start = 1'b1;
+    end
+
+    always @(posedge ref_clk or negedge rst_n) begin
+        if (!rst_n) begin
+            a_loop_valid   <= 1'b0;
+            a_loop_sp      <= 0;
+            a_loop_pass    <= 0;
+            a_loop_gap_cnt <= 0;
+            a_loop_data    <= 8'h00;
+        end else if (!a_loop_start) begin
+            a_loop_valid <= 1'b0;
+        end else if (a_loop_gap_cnt > 0) begin
+            a_loop_gap_cnt <= a_loop_gap_cnt - 1;
+            a_loop_valid   <= 1'b0;
+        end else if (!a_loop_valid) begin
+            if ((a_loop_pass < a_loop_loops) && (a_loop_sp < slen)) begin
+                a_loop_data  <= smem[a_loop_sp];
+                a_loop_valid <= 1'b1;
+            end
+        end else if (a_loop_mem_ready) begin
+            if (a_loop_sp + 1 < slen) begin
+                a_loop_sp   <= a_loop_sp + 1;
+                a_loop_data <= smem[a_loop_sp + 1];
+            end else begin
+                a_loop_valid   <= 1'b0;
+                a_loop_sp      <= 0;
+                a_loop_pass    <= a_loop_pass + 1;
+                a_loop_gap_cnt <= a_loop_gap;
+                $display("A-LOOP pass %0d done t=%0t (passes=%0d/%0d)",
+                         a_loop_pass, $time, a_loop_pass + 1, a_loop_loops);
+            end
+        end
+    end
+
+    // 收口：6 帧渲染完 + 200k clk100 稳定，通知主循环
+    initial begin : a_loop_done
+        wait (init_done === 1'b1);
+        wait (frames_done >= a_loop_loops*a_loop_fpp);
+        repeat (200000) @(posedge clk100);
+        eth_tx_done = 1'b1;
+        $display("A-LOOP done t=%0t frames=%0d hdr_ok=%0d stream_reset=%0d commit=%0d a_pkt=%0d a_byte=%0d",
+                 $time, frames_done, a_loop_hdr_ok_rises, a_loop_stream_resets,
+                 commit_no, a_loop_tx_pkt, a_loop_tx_byte);
+    end
 `endif
 
     // ================= 主控 =================
@@ -1490,6 +1806,7 @@ module tb_yxvp_bboard;
     reg     init_done = 1'b0;
 `ifdef P7_CREDIT
 `ifdef P6_E2E
+`ifndef A_LOOP
     // ---- 卡死定性心跳 + 源停滞转储（gmii_clk 域）----
     //   POLL 全在 clk100 域：若 clk100 停摆/X，POLL 全部静默但 gmii_clk 仍在跑。
     //   本探针用 gmii_clk 打印 cyc/$time/clk100 是否 X/A 状态，区分
@@ -1516,6 +1833,7 @@ module tb_yxvp_bboard;
         if (hb % 2000000 == 0)
             $display("HB t=%0t cyc=%0d sp=%0d room=%0d mode=%0d", $time, cyc, a_sp, u_ethrx.fifo_room, a_cr_mode);
     end
+`endif    // !A_LOOP
 `endif
 `endif    // 顶层 SDRAM 初始化完成（ETH 发送进程的门）
     initial begin
@@ -1652,6 +1970,7 @@ module tb_yxvp_bboard;
 `endif
 `ifdef P6_E2E
 `ifdef P7_CREDIT
+`ifndef A_LOOP
                 $display("POLLCR t=%0d cr_pkts=%0d cr_room=%0d cr_seq=%0d to=%b gaps=%0d mag=%0d len=%0d | tx_sent=%0d tx_room=%0d | a_base=%0d a_laun=%0d mode=%0d cap=%0d/%b loss=%0d drop=%0d sil=%0d cdc=%0d/%0d jit=%0d",
                          cyc, a_cr_pkts, a_cr_room, a_cr_seq, a_cr_timeout,
                          a_cr_seq_gaps, a_cr_magic_errs, a_cr_len_errs,
@@ -1660,11 +1979,20 @@ module tb_yxvp_bboard;
                          a_cr_mode, cr_cap, cr_cap_active, cr_loss, cr_drop_pkt,
                          cr_in_silence, cdc_ovf, cdc_dup, cr_jitter);
 `endif
+`endif
+`ifdef A_LOOP
+                $display("POLLAL t=%0d ok=%0d drop=%0d bytes=%0d room=%0d | a: pkt=%0d byte=%0d frm=%0d mode=%0d hdr_ok=%0d rst=%0d commit=%0d",
+                         cyc, eth_ok_cnt, eth_drop_cnt, eth_byte_cnt, eth_room,
+                         a_loop_tx_pkt, a_loop_tx_byte, a_loop_tx_frame,
+                         a_loop_cr_mode, a_loop_hdr_ok_rises,
+                         a_loop_stream_resets, commit_no);
+`else
                 $display("POLLETH t=%0d tt=%0t ok=%0d drop=%0d bytes=%0d room=%0d | a: ps=%0d st=%0d pkt=%0d byte=%0d short=%0d frm=%0d win=%0d/%0d sp=%0d clk125=%0d",
                          cyc, $time, eth_ok_cnt, eth_drop_cnt, eth_byte_cnt, eth_room,
                          u_asender.ps, u_asender.st, a_tx_pkt, a_tx_byte,
                          a_tx_short, a_tx_frame,
                          u_asender.win_sent, u_asender.win_total, a_sp, p6_clk125);
+`endif
 `endif
                 $fflush;      // 实时落盘（长跑时 POLL/FRAME 可即时观测）
             end
@@ -1676,7 +2004,12 @@ module tb_yxvp_bboard;
         // 等渲染/扫描收尾 + 显示至少一整有效遍（P3：AXIS 对拍覆盖 720 行）
         // ★ 收尾条件：等 5 帧渲染完成（frames_done*BH），并保证显示已覆盖
         //   至少 720 行有效遍；不能用 ax_lines 单独触发（会早退，实测只跑 3 帧）
-        while (cyc < wd && (frames_done < 5 || bands_scanned < 5*BH || ax_lines < 720)) begin
+        `ifdef A_LOOP
+        while (cyc < wd && (frames_done < a_loop_loops*a_loop_fpp ||
+                            bands_scanned < a_loop_loops*a_loop_fpp*BH || ax_lines < H)) begin
+`else
+        while (cyc < wd && (frames_done < 5 || bands_scanned < 5*BH || ax_lines < H)) begin
+`endif
             @(posedge clk100); cyc = cyc + 1;
             if (frame_done_vq) begin
                 frames_done = frames_done + 1;
@@ -1745,9 +2078,18 @@ module tb_yxvp_bboard;
 
         // ---- 收口判定 2：逐条判据打印实际值（FAIL 可定位到条）----
         // 判据严格强于旧版（旧版仅 scan_errs==0 && disp_errs==0 && frames_done>=5）
-        pd = (dec_frames    == 5);
-        pf = (frames_done   == 5);
-        pb = (bands_scanned == 5*BH);   // 720p: 5*180 = 900
+`ifdef A_LOOP
+        want_frames = a_loop_loops*a_loop_fpp;  // 每轮帧数从流头 nframe 解析
+        want_bands  = a_loop_loops*a_loop_fpp*BH;
+        cp_expect_v = a_loop_cp_expect;        // LOOPS × (NB − ch1)，ch1 从流头解析
+`else
+        want_frames = 5;
+        want_bands  = 5*BH;
+        cp_expect_v = 3*NBW - 6588;
+`endif
+        pd = (dec_frames    == want_frames);
+        pf = (frames_done   == want_frames);
+        pb = (bands_scanned == want_bands);   // 720p: 5*180 = 900
         pg = (golden_errs   == 0);
         ps = (scan_errs     == 0);
         px = (xz_errs       == 0);
@@ -1757,17 +2099,23 @@ module tb_yxvp_bboard;
         pig = (gidx_on == 0) || (idx_golden_errs == 0);
         pce = (u_top.u_ixbuf.cp_err == 0);
         // cp 分时服务精确计数（fetch v5 契约闭环验收，真实流专属）：
-        //   交付 = ΣDELTA(NB-npatch) = 3*NBW-6588（f1 D595/f2 D355/f4 D5638）。
+        //   交付 = ΣDELTA(NB-npatch)。5 帧流：3*NBW-6588；A_LOOP 2 帧流：
+        //   LOOPS*(NB-ch1)，ch1 由 TB 从流帧头解析（本流 595）。
         //   重 LOAD 次数依赖运行期抢占时序（帧尾空闲窗被新帧 SWAP 打断 →
         //   重入重 LOAD），不做精确门禁，仅作观测。
-        pcp = (gidx_on == 0) || (cp_deliv == 3*NBW - 6588);
+        pcp = (gidx_on == 0) || (cp_deliv == cp_expect_v);
         // 首帧 KEY 强制校验收口（hdr_parse f0_chk；模式 1 无 hdr_parse → 悬空 Z 视为通过）
         phe = (u_top.hdr_err_w !== 1'b1);
         // P3 显示判据：AXIS 内容对拍 + 覆盖 ≥1 有效遍 + 写读窗互斥 + RD1 供数
-        pax = (ax_errs == 0) && (ax_lines >= 720);
+        pax = (ax_errs == 0) && (ax_lines >= H);
 `ifdef BBOARD_ETH
         // P4 传输层判据：全部包 CRC 正确（ok=包数）、零丢包、转发的字节数
         // 必须等于源文件长度（slen）。
+`ifdef A_LOOP
+        // A_LOOP：A 顶层把同一段流播 LOOPS 轮 → 期望字节数 = LOOPS*slen。
+        peth = (eth_ok_cnt == a_tx_pkt) && (eth_drop_cnt == 0) &&
+               (eth_byte_cnt == a_loop_loops*slen);
+`else
 `ifdef P6_E2E
         // ★ P6：分片长度由 A 发送器决定（FRAG_LEN=1472），而 e_npkt 是按 TB 自己
         //   的 1024B 口径算的（P4 旧路径）→ 直接比会拿 203 去比 292，必然红。
@@ -1780,6 +2128,7 @@ module tb_yxvp_bboard;
         peth = (eth_ok_cnt == e_npkt) && (eth_drop_cnt == 0) &&
                (eth_byte_cnt == slen);
 `endif
+`endif
 `else
         peth = 1'b1;
 `endif
@@ -1787,24 +2136,56 @@ module tb_yxvp_bboard;
         // disp_stall 含消隐期冲洗（正常），且已被 skid 吸收——ax_errs=0 是
         // 更强的逐像素证据，故 stall 仅作观测，不进 AND 链。
         pst = 1'b1;
-        $display("GATE dec_frames=%0d(want 5:%s) frames_done=%0d(want 5:%s) bands=%0d(want %0d:%s) golden=%0d(want 0:%s) scan=%0d(want 0:%s) xz=%0d(want 0:%s) mem=%0d/%0d(want >0:%s) igold=%0d(want 0:%s) cperr=%0d(want 0:%s) cpdeliv=%0d(want %0d:%s) cploads=%0d hdrerr=%0d(want 0:%s) axerr=%0d(want 0:%s) axlines=%0d(want >=720:%s) mutex=%0d(want 0:%s) dstall=%0d(want 0:%s)",
-                 dec_frames, pd?"OK":"BAD", frames_done, pf?"OK":"BAD",
-                 bands_scanned, 5*BH, pb?"OK":"BAD",
+`ifdef A_LOOP
+        // ---- A_LOOP 专属判据（不放松既有判据，是在其上追加）----
+        //   循环重同步：hdr_ok 每轮 1 次；stream_reset 只在第 2/3 轮的 "YXV2"
+        //   全 4 字节校验通过时打拍 → 2 次。commit_no 必须 1→6 单调。
+        paloop = (a_loop_hdr_ok_rises == a_loop_loops) &&
+                 (a_loop_stream_resets == a_loop_loops - 1) &&
+                 (a_loop_commit_nonmono == 0) &&
+                 // ★ B 的 commit_no 从 16'hFFFF 递增，首帧提交后为 0；
+                 //   6 次提交 → 0..5（任务口径的 1..6 是提交序号）。
+                 (commit_no == want_frames - 1) &&
+                 (a_loop_cr_mode_bad == 0) &&
+                 (a_cr_timeout == 1'b0);
+        $display("GATE-ALOOP hdr_ok=%0d(want %0d:%s) stream_reset=%0d(want %0d:%s) commit=%0d(want %0d:0-based:%s) nonmono=%0d(want 0:%s) cr_mode_bad=%b(want 0:%s) cr_to=%b(want 0:%s) a_frm=%0d",
+                 a_loop_hdr_ok_rises, a_loop_loops,
+                 (a_loop_hdr_ok_rises == a_loop_loops)?"OK":"BAD",
+                 a_loop_stream_resets, a_loop_loops-1,
+                 (a_loop_stream_resets == a_loop_loops-1)?"OK":"BAD",
+                 commit_no, want_frames-1,
+                 (commit_no == want_frames-1)?"OK":"BAD",
+                 a_loop_commit_nonmono, (a_loop_commit_nonmono == 0)?"OK":"BAD",
+                 a_loop_cr_mode_bad, (a_loop_cr_mode_bad == 0)?"OK":"BAD",
+                 a_cr_timeout, (a_cr_timeout == 0)?"OK":"BAD",
+                 a_loop_tx_frame);
+`endif
+        $display("GATE dec_frames=%0d(want %0d:%s) frames_done=%0d(want %0d:%s) bands=%0d(want %0d:%s) golden=%0d(want 0:%s) scan=%0d(want 0:%s) xz=%0d(want 0:%s) mem=%0d/%0d(want >0:%s) igold=%0d(want 0:%s) cperr=%0d(want 0:%s) cpdeliv=%0d(want %0d:%s) cploads=%0d hdrerr=%0d(want 0:%s) axerr=%0d(want 0:%s) axlines=%0d(want >=%0d:%s) mutex=%0d(want 0:%s) dstall=%0d(want 0:%s)",
+                 dec_frames, want_frames, pd?"OK":"BAD", frames_done, want_frames, pf?"OK":"BAD",
+                 bands_scanned, want_bands, pb?"OK":"BAD",
                  golden_errs, pg?"OK":"BAD",
                  scan_errs, ps?"OK":"BAD",
                  xz_errs, px?"OK":"BAD",
                  nx_idx, nx_fb, pm?"OK":"BAD",
                  idx_golden_errs, pig?"OK":"BAD",
                  u_top.u_ixbuf.cp_err, pce?"OK":"BAD",
-                 cp_deliv, 3*NBW - 6588, pcp?"OK":"BAD",
+                 cp_deliv, cp_expect_v, pcp?"OK":"BAD",
                  cp_loads,
                  u_top.hdr_err_w, phe?"OK":"BAD",
                  ax_errs, pax?"OK":"BAD",
-                 ax_lines, (ax_lines >= 720)?"OK":"BAD",
+                 ax_lines, H, (ax_lines >= H)?"OK":"BAD",
                  mutex_errs, pmu?"OK":"BAD",
                  disp_stall_w, pst?"OK":"BAD");
         $display("GATE-WR1 eq_errs=%0d(want 0:%s)", wr1_eq_errs, (wr1_eq_errs == 0)?"OK":"BAD");
 `ifdef BBOARD_ETH
+`ifdef A_LOOP
+        $display("GATE-ETH ok=%0d(want %0d=A.pkt:%s) drop=%0d(want 0:%s) bytes=%0d(want %0d=%0d*len:%s) a_bytes=%0d",
+                 eth_ok_cnt, a_tx_pkt, (eth_ok_cnt == a_tx_pkt)?"OK":"BAD",
+                 eth_drop_cnt, (eth_drop_cnt == 0)?"OK":"BAD",
+                 eth_byte_cnt, a_loop_loops*slen, a_loop_loops,
+                 (eth_byte_cnt == a_loop_loops*slen)?"OK":"BAD",
+                 a_tx_byte);
+`else
 `ifdef P6_E2E
         $display("GATE-ETH ok=%0d(want %0d=A.pkt:%s) drop=%0d(want 0:%s) bytes=%0d(want %0d:%s) a_bytes=%0d",
                  eth_ok_cnt, a_tx_pkt, (eth_ok_cnt == a_tx_pkt)?"OK":"BAD",
@@ -1816,6 +2197,7 @@ module tb_yxvp_bboard;
                  eth_ok_cnt, e_npkt, (eth_ok_cnt == e_npkt)?"OK":"BAD",
                  eth_drop_cnt, (eth_drop_cnt == 0)?"OK":"BAD",
                  eth_byte_cnt, slen, (eth_byte_cnt == slen)?"OK":"BAD");
+`endif
 `endif
         // ★ 压力分支必须留在本 `ifdef BBOARD_ETH` 内：它引用的 nostall / eth_* /
         //   e_npkt / slen 都只在 ETH 构建里声明。初版把 `if (nostall)` 写到了
@@ -1847,7 +2229,8 @@ module tb_yxvp_bboard;
         end else
 `endif
             pfinal = (pd && pf && pb && pg && ps && px && pm && pig && pce && pcp &&
-                      phe && pax && pmu && pst && peth && (wr1_eq_errs == 0));
+                      phe && pax && pmu && pst && peth && paloop &&
+                      (wr1_eq_errs == 0));
         $display("=== TB-SUMMARY: %s ===", pfinal ? "ALL PASS" : "FAIL");
         $display("DECFRAMES=%0d", dec_frames); $display("IXWR ivc=%0d gnc=%0d psc=%0d ldc=%0d fwc=%0d", ivc, gnc, psc, ldc, fwc); $display("GOLDEN=%0d", golden_errs);
         $display("CNT: frames=%0d bands=%0d scan_errs=%0d ax_errs=%0d ax_beats=%0d ax_lines=%0d disp_pass=%0d disp_stall=%0d vbl_loads=%0d stall2=%0d/%0d (%0d%%)",

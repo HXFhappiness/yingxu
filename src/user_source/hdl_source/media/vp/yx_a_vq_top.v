@@ -99,7 +99,8 @@ module yx_a_vq_top #(
 
     // ---- 调试：sender 内部 GMII（TB 用；硬件悬空）----
     output wire [7:0]  dbg_gmii_txd,
-    output wire        dbg_gmii_txen
+    output wire        dbg_gmii_txen,
+    output wire        dbg_clk125        // ★ P7-e2 A_LOOP：B 侧按 A 的 125M 采 GMII
 );
 
     // =====================================================================
@@ -444,5 +445,6 @@ module yx_a_vq_top #(
     // =====================================================================
     assign dbg_gmii_txd  = gmii_txd;
     assign dbg_gmii_txen = gmii_txen;
+    assign dbg_clk125    = clk125;
 
 endmodule
