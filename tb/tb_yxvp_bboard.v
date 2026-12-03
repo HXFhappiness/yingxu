@@ -644,6 +644,16 @@ module tb_yxvp_bboard;
     wire        a_loop_eth_mdc;
     wire        a_loop_eth_mdio;
     pullup (a_loop_eth_mdio);       // A 板 PHY 侧上拉（无 PHY 模型 → cfg_skip）
+`ifdef A_PLAYER
+    reg  a_pl_key_next  = 1'b0;
+    reg  a_pl_key_enter = 1'b0;
+    wire a_pl_rd_start;
+    wire [27:0] a_pl_rd_sector;
+    wire [15:0] a_pl_rd_count;
+`else
+    wire a_pl_key_next  = 1'b0;
+    wire a_pl_key_enter = 1'b0;
+`endif
 
     // ★ B 侧看门狗从 5,000,000@100M（50ms）缩到 50,000@100M（0.5ms），
     //   与 A 的 GAP 100,000@50M（2ms）配对；负控 GAP 20,000@50M（0.4ms）<
@@ -652,7 +662,14 @@ module tb_yxvp_bboard;
 
     yx_a_vq_top #(
         .SRC_MEM         (1),
-        .GAP_CYC         (100000),  // SRC_MEM=1 不用；TB 自己控循环间隔
+`ifdef A_PLAYER
+        .SRC_DIR         (1),
+`endif
+`ifdef A_PLAYER
+        .GAP_CYC         (2000000),  // 40 ms: B 720p drain ~33 ms before next magic
+`else
+        .GAP_CYC         (100000),
+`endif  // SRC_MEM=1 不用；TB 自己控循环间隔
         .PHY_ADDR        (5'd1),
         .PHY_INIT_WAIT   (2000),    // 缩短：A_LOOP 不判 PHY
         .CR_TMO_MS       (10),
@@ -675,6 +692,14 @@ module tb_yxvp_bboard;
         .mem_valid    (a_loop_mem_valid),
         .mem_data     (a_loop_mem_data),
         .mem_ready    (a_loop_mem_ready),
+        .key_next     (a_pl_key_next),
+        .key_prev     (1'b0),
+        .key_enter    (a_pl_key_enter),
+        .key_play_pause(1'b0),
+        .key_back     (1'b0),
+        .sw_loop      (1'b0),
+        .force_degraded(1'b0),
+        .menu_addr    (9'd0),
         .eth_rxc      (1'b0),
         .eth_rxd      (4'd0),
         .eth_rxdv     (1'b0),
@@ -697,6 +722,11 @@ module tb_yxvp_bboard;
         .phy_rxcr_r   (),
         .dbg_gmii_txd (a_loop_txd),
         .dbg_gmii_txen(a_loop_txen),
+`ifdef A_PLAYER
+        .dbg_rd_start (a_pl_rd_start),
+        .dbg_rd_sector(a_pl_rd_sector),
+        .dbg_rd_count (a_pl_rd_count),
+`endif
         .dbg_clk125   (a_loop_clk125)
     );
 
@@ -1756,6 +1786,7 @@ module tb_yxvp_bboard;
         a_loop_start = 1'b1;
     end
 
+`ifndef A_PLAYER
     always @(posedge ref_clk or negedge rst_n) begin
         if (!rst_n) begin
             a_loop_valid   <= 1'b0;
@@ -1789,6 +1820,8 @@ module tb_yxvp_bboard;
     end
 
     // 收口：6 帧渲染完 + 200k clk100 稳定，通知主循环
+`endif // !A_PLAYER
+
     initial begin : a_loop_done
         wait (init_done === 1'b1);
         wait (frames_done >= a_loop_loops*a_loop_fpp);
@@ -1801,6 +1834,86 @@ module tb_yxvp_bboard;
 `endif
 
     // ================= 主控 =================
+`ifdef A_PLAYER
+    // ================= P7-f f1 L3: disk image -> player -> A top =================
+    reg [7:0] dimg [0:1048575];
+    integer dimg_n, dimg_f;
+    reg [255:0] dimg_path;
+    reg [31:0] pl_idx, pl_rem;
+
+    initial begin : pl_disk_load
+        if (!$value$plusargs("DISK=%s", dimg_path)) begin
+            $display("TB-ERR: +DISK required for A_PLAYER"); $finish;
+        end
+        dimg_f = $fopen(dimg_path, "rb");
+        if (dimg_f == 0) begin $display("TB-ERR: cannot open %0s", dimg_path); $finish; end
+        dimg_n = $fread(dimg, dimg_f);
+        $fclose(dimg_f);
+        $display("A-PLAYER disk=%0s bytes=%0d", dimg_path, dimg_n);
+    end
+
+    always @(posedge ref_clk or negedge rst_n) begin
+        if (!rst_n) begin
+            a_loop_valid <= 1'b0;
+            a_loop_data  <= 8'h00;
+            pl_idx       <= 32'd0;
+            pl_rem       <= 32'd0;
+        end
+        else if (a_pl_rd_start) begin
+            pl_idx       <= ({4'd0, (a_pl_rd_sector - 28'd3_000_000)} << 9);
+            pl_rem       <= {16'd0, a_pl_rd_count} << 9;
+            a_loop_valid <= 1'b1;
+            a_loop_data  <= dimg[({4'd0, (a_pl_rd_sector - 28'd3_000_000)} << 9)];
+        end
+        else if (a_loop_valid && a_loop_mem_ready) begin
+            if (pl_rem == 32'd1) begin
+                a_loop_valid <= 1'b0;
+                pl_rem       <= 32'd0;
+            end
+            else begin
+                pl_idx       <= pl_idx + 32'd1;
+                a_loop_data  <= dimg[pl_idx + 32'd1];
+                pl_rem       <= pl_rem - 32'd1;
+            end
+        end
+    end
+
+    task pl_next;
+        begin
+            @(posedge ref_clk); a_pl_key_next <= 1'b1;
+            @(posedge ref_clk); a_pl_key_next <= 1'b0;
+            @(posedge ref_clk);
+        end
+    endtask
+    task pl_enter;
+        begin
+            @(posedge ref_clk); a_pl_key_enter <= 1'b1;
+            @(posedge ref_clk); a_pl_key_enter <= 1'b0;
+            @(posedge ref_clk);
+        end
+    endtask
+
+    initial begin : pl_keys
+        // Do not start a segment before the B board SDRAM/scanout is ready.
+        wait (init_done === 1'b1);
+        wait (u_a_top.pl_dir_ready === 1'b1);
+        wait (u_a_top.pl_state === 4'd4);
+        $display("A-PLAYER menu t=%0t nent=%0d", $time, u_a_top.pl_n_entries);
+        pl_next; pl_enter;
+        wait (u_a_top.pl_state === 4'd5);
+        wait (u_a_top.pl_state === 4'd4);
+        $display("A-PLAYER segment1 done t=%0t frm=%0d", $time, frames_done);
+        pl_next; pl_enter;
+        wait (u_a_top.pl_state === 4'd5);
+        wait (u_a_top.pl_state === 4'd4);
+        $display("A-PLAYER segment2 done t=%0t frm=%0d", $time, frames_done);
+        pl_next; pl_enter;
+        wait (u_a_top.pl_state === 4'd5);
+        wait (u_a_top.pl_state === 4'd4);
+        $display("A-PLAYER segment0 done t=%0t frm=%0d", $time, frames_done);
+    end
+`endif
+
     integer wd = 12000000;
     integer cyc = 0;
     reg     init_done = 1'b0;

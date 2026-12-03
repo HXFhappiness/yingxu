@@ -24,3 +24,9 @@ set_clock_groups -name cdc_a_tx_rx -asynchronous \
 set_clock_groups -name cdc_a_sys_rx -asynchronous \
     -group [get_clocks {sys_clk_50m}] \
     -group [get_clocks {b_eth_rxc_125m}]
+
+# P7-f f2: menu pixel domain (pll_hdmi1_4b #2, u_vqpix). The name RAM and the
+# status counters are the only crossings; both are dual-clock/2FF by design.
+set_clock_groups -name cdc_a_pix_sys -asynchronous     -group [get_clocks {sys_clk_50m}]     -group [get_clocks {*u_vqpix*clkc[1]}]
+
+set_clock_groups -name cdc_a_pix_tx -asynchronous     -group [get_clocks {*u_vqpix*clkc[1]}]     -group [get_clocks {u_vq/u_pll/pll_inst.clkc[0]}]

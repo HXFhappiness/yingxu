@@ -29,6 +29,7 @@ set srcs [list \
     $root/src/user_source/hdl_source/design_top_wrapper.v \
     $root/src/user_source/hdl_source/hdmi_phy_warpper.v \
     $root/src/user_source/hdl_source/key_remove_shakes.v \
+    $root/src/user_source/hdl_source/yingxu_font8x16_lite.v \
     $root/src/user_source/hdl_source/lane_lvds_10_1.v \
     $root/src/user_source/hdl_source/video_source_test.v \
     $root/src/user_source/hdl_source/yingxu_sdram_framebuffer.v \
@@ -69,6 +70,10 @@ set srcs [list \
     $root/al_ip/ODDR_0/ODDR_0.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_vq_top.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_afifo.v \
+    $root/src/user_source/hdl_source/media/vp/yx_a_vqdir.v \
+    $root/src/user_source/hdl_source/media/vp/yx_a_vq_player.v \
+    $root/src/user_source/hdl_source/media/vp/yx_a_key_ctrl.v \
+    $root/src/user_source/hdl_source/media/vp/yx_a_menu.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_vq_sender.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_credit_rx.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_credit_cdc.v \

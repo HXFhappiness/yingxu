@@ -375,6 +375,150 @@ module yingxu_font8x16_lite (
                 default: row_bits = 8'b00000000;
             endcase
         end
+        8'h23: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b00010100;
+                3'd1: row_bits = 8'b00010100;
+                3'd2: row_bits = 8'b01111111;
+                3'd3: row_bits = 8'b00010100;
+                3'd4: row_bits = 8'b01111111;
+                3'd5: row_bits = 8'b00010100;
+                3'd6: row_bits = 8'b00010100;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h2D: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b00000000;
+                3'd1: row_bits = 8'b00000000;
+                3'd2: row_bits = 8'b00000000;
+                3'd3: row_bits = 8'b01111110;
+                3'd4: row_bits = 8'b00000000;
+                3'd5: row_bits = 8'b00000000;
+                3'd6: row_bits = 8'b00000000;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h2E: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b00000000;
+                3'd1: row_bits = 8'b00000000;
+                3'd2: row_bits = 8'b00000000;
+                3'd3: row_bits = 8'b00000000;
+                3'd4: row_bits = 8'b00000000;
+                3'd5: row_bits = 8'b00001100;
+                3'd6: row_bits = 8'b00001100;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h2F: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b00000000;
+                3'd1: row_bits = 8'b00000010;
+                3'd2: row_bits = 8'b00000100;
+                3'd3: row_bits = 8'b00001000;
+                3'd4: row_bits = 8'b00010000;
+                3'd5: row_bits = 8'b00100000;
+                3'd6: row_bits = 8'b01000000;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h3D: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b00000000;
+                3'd1: row_bits = 8'b00000000;
+                3'd2: row_bits = 8'b01111110;
+                3'd3: row_bits = 8'b00000000;
+                3'd4: row_bits = 8'b01111110;
+                3'd5: row_bits = 8'b00000000;
+                3'd6: row_bits = 8'b00000000;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h42: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b01111100;
+                3'd1: row_bits = 8'b01000010;
+                3'd2: row_bits = 8'b01000010;
+                3'd3: row_bits = 8'b01111100;
+                3'd4: row_bits = 8'b01000010;
+                3'd5: row_bits = 8'b01000010;
+                3'd6: row_bits = 8'b01111100;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h46: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b01111110;
+                3'd1: row_bits = 8'b01000000;
+                3'd2: row_bits = 8'b01000000;
+                3'd3: row_bits = 8'b01111100;
+                3'd4: row_bits = 8'b01000000;
+                3'd5: row_bits = 8'b01000000;
+                3'd6: row_bits = 8'b01000000;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h4B: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b01000010;
+                3'd1: row_bits = 8'b01000100;
+                3'd2: row_bits = 8'b01001000;
+                3'd3: row_bits = 8'b01110000;
+                3'd4: row_bits = 8'b01001000;
+                3'd5: row_bits = 8'b01000100;
+                3'd6: row_bits = 8'b01000010;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h50: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b01111100;
+                3'd1: row_bits = 8'b01000010;
+                3'd2: row_bits = 8'b01000010;
+                3'd3: row_bits = 8'b01111100;
+                3'd4: row_bits = 8'b01000000;
+                3'd5: row_bits = 8'b01000000;
+                3'd6: row_bits = 8'b01000000;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h51: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b00111100;
+                3'd1: row_bits = 8'b01000010;
+                3'd2: row_bits = 8'b01000010;
+                3'd3: row_bits = 8'b01000010;
+                3'd4: row_bits = 8'b01001010;
+                3'd5: row_bits = 8'b01000100;
+                3'd6: row_bits = 8'b00111010;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h53: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b00111100;
+                3'd1: row_bits = 8'b01000010;
+                3'd2: row_bits = 8'b01000000;
+                3'd3: row_bits = 8'b00111100;
+                3'd4: row_bits = 8'b00000010;
+                3'd5: row_bits = 8'b01000010;
+                3'd6: row_bits = 8'b00111100;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
+        8'h57: begin
+            case (row_idx)
+                3'd0: row_bits = 8'b01000010;
+                3'd1: row_bits = 8'b01000010;
+                3'd2: row_bits = 8'b01000010;
+                3'd3: row_bits = 8'b01011010;
+                3'd4: row_bits = 8'b01100110;
+                3'd5: row_bits = 8'b01000010;
+                3'd6: row_bits = 8'b01000010;
+                default: row_bits = 8'b00000000;
+            endcase
+        end
         default: row_bits = 8'b00000000;
         endcase
     end

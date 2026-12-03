@@ -49,7 +49,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init')]
+    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3')]
     [string]$Entry,
     [switch]$CompileOnly
 )
@@ -291,7 +291,9 @@ $Entries['a_loop'] = @{
                  '+GAP_CYC=2000000', '+WD=20000000')
     Sources  = $Entries['p7_credit'].Sources + @(
         "$VP\yx_a_vq_top.v",
-        "$VP\yx_a_afifo.v"
+        "$VP\yx_a_afifo.v",
+        "$VP\yx_a_vqdir.v",
+        "$VP\yx_a_vq_player.v"
     )
 }
 
@@ -332,7 +334,67 @@ $Entries['phy_init'] = @{
     )
 }
 
+# ---- 入口 8: a_vqdir（P7-f f1 L1：YXVQ 目录解析，秒级）----
+# Pre 先用 mk_vqdisk.py 生成 3 段镜像；TB 读回前 512 B 逐字段校验。
+$Entries['a_vqdir'] = @{
+    Defines  = @('YINGXU_SIM')
+    Golden   = $false
+    Pre      = 'python -I tools\mk_vqdisk.py -o out\vqdisk_test.img out\vp_720_5f.yxv2 out\vp_720_2f.yxv2 out\vp_320x180_2f.yxv2'
+    PlusArgs = @('+DISK=out\vqdisk_test.img')
+    Sources  = @(
+        'tb\tb_a_vqdir.v',
+        "$VP\yx_a_vqdir.v"
+    )
+}
+
+# ---- 入口 9: a_player（P7-f f1 L2：目录/选段/暂停/切段/循环 FSM，秒级）----
+$Entries['a_player'] = @{
+    Defines  = @('YINGXU_SIM')
+    Golden   = $false
+    PlusArgs = @()
+    Sources  = @(
+        'tb\tb_a_player.v',
+        "$VP\yx_a_vq_player.v",
+        "$VP\yx_a_vqdir.v"
+    )
+}
+
+# ---- entry 10: a_menu (P7-f f2, 720p GATE-MENU, seconds) ----
+$Entries['a_menu'] = @{
+    Defines  = @('YINGXU_SIM')
+    Golden   = $false
+    PlusArgs = @()
+    Sources  = @(
+        'tb\tb_a_menu.v',
+        "$VP\yx_a_menu.v",
+        "src\user_source\hdl_source\yingxu_font8x16_lite.v"
+    )
+}
+
+# ---- entry 11: a_player_l3 (P7-f L3: player -> A top -> B, 3 segments) ----
+$Entries['a_player_l3'] = @{
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
+                 'P7_CREDIT', 'CREDIT_TX', 'A_LOOP', 'A_PLAYER')
+    Stream   = 'out\vp_720_2f.yxv2'
+    Golden   = $true
+    Pre      = 'python -I tools\mk_vqdisk.py -o out\vqdisk_720_2f_3.img out\vp_720_2f.yxv2 out\vp_720_2f.yxv2 out\vp_720_2f.yxv2'
+    PlusArgs = @('+STREAM=out\vp_720_2f.yxv2', '+LOOPS=3',
+                 '+GAP_CYC=2000000', '+WD=20000000',
+                 '+DISK=out\vqdisk_720_2f_3.img')
+    Sources  = $Entries['a_loop'].Sources
+}
+
 $Cfg = $Entries[$Entry]
+
+# ---- 入口预处理（可选的 Pre 命令行；失败按 INPUT-FAIL 处理）----
+if ($Cfg.Pre) {
+    Write-Output ('PRE: ' + $Cfg.Pre)
+    cmd /c $Cfg.Pre
+    if ($LASTEXITCODE -ne 0) {
+        Write-Output ('PRE-FAIL exit=' + $LASTEXITCODE + ' cmd=' + $Cfg.Pre)
+        exit 1
+    }
+}
 
 # ---- 文件金标预生成（真实流入口）----
 # gen_golden.py 解析码流 → 每帧窗状态 idx.mem + 每帧行缓冲期望 fb.mem；

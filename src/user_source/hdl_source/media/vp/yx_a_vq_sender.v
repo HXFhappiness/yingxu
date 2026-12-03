@@ -197,6 +197,9 @@ module yx_a_vq_sender #(
 
     reg  [16:0] nb2;             // NB×2
     reg  [13:0] mb;              // ceil(NB/8)
+    // ★ P7-f：mb = (NB+7)>>3 从 MULT18 后拆一拍（pr20 该路径 −0.012）
+    reg  [31:0] nb32_r;
+    reg         mb_pend;
     // P7-e：period 计算两级流水（125M 域 TD 收敛）
     reg  [16:0] body_len_r;
     reg  [31:0] frh_prod_r;
@@ -299,10 +302,19 @@ module yx_a_vq_sender #(
     //   ★ 'Y' 检测单独打一拍（done_is_y），不要把 src_data 的 8 位比较塞进
     //     src_ready_r 的组合锥（pr14 实测该比较让 125M TX 从 +0.146 掉到 −0.151）。
     //     PS_DONE 下 src_data 由 AFIFO 保持稳定，打一拍不影响功能。
+    // ★ P7-f：AFIFO BRAM clk2q + 比较 LUT 的最差路径 7.9 ns（pr20 clk2 −0.040）。
+    //   先把 src_data 打一拍，再用寄存副本判 'Y' —— 路径拆成
+    //   BRAM→src_data_q（短）与 src_data_q→done_is_y（寄存器→LUT→寄存器）。
+    //   PS_DONE 下 src_data 由 AFIFO 保持，多一拍不影响重启语义。
+    reg [7:0] src_data_q;
+    always @(posedge clk125 or posedge rst_p) begin
+        if (rst_p) src_data_q <= 8'h00;
+        else       src_data_q <= src_data;
+    end
     reg done_is_y;
     always @(posedge clk125 or posedge rst_p) begin
         if (rst_p) done_is_y <= 1'b0;
-        else       done_is_y <= (src_data == 8'h59);
+        else       done_is_y <= (src_data_q == 8'h59);
     end
     wire restart_hdr = (ps == PS_DONE) && !flush_req && src_valid && done_is_y;
     // ★ P7-e2：src_ready 打一拍，切断 `win_sent → 32 位比较 → AFIFO csb`
@@ -401,6 +413,7 @@ module yx_a_vq_sender #(
             k_b<=0; ch0<=0; ch1<=0; ch2b<=0;
             body_len_r<=17'd0; frh_prod_r<=32'd0; period_pend<=2'd0;
             pro_total_r<=32'd0; pro_prod_r<=32'd0; pro_pend<=2'd0;
+            nb32_r<=32'd0; mb_pend<=1'b0;
             period<=PRO_CYC;
         end else begin
             // ★ period_pend 的移位必须放在本 always 块**最前面**：
@@ -441,7 +454,8 @@ module yx_a_vq_sender #(
             case (ps)
             PS_FH0: if (push_byte && (hcnt == 5'd19)) begin
                 nb2       <= {nb32[15:0], 1'b0};
-                mb        <= (nb32[15:0] + 16'd7) >> 3;
+                nb32_r    <= nb32;
+                mb_pend   <= 1'b1;
                 nf_left   <= {nf_hi, nf_lo};
                 win_total <= {16'd0, cb_hi, cb_lo} << 5;   // cbn×32
                 pro_total_r <= pro_total;
@@ -488,6 +502,12 @@ module yx_a_vq_sender #(
             end
             default: ;
             endcase
+
+            // ---- mb 流水：头末拍锁 nb32，次拍再算 ceil(NB/8) ----
+            if (mb_pend) begin
+                mb      <= (nb32_r[15:0] + 16'd7) >> 3;
+                mb_pend <= 1'b0;
+            end
 
             // ---- period 两级流水（P7-e 125M 收敛）----
             //   边界（fcnt==4）只锁 body_len；下一拍乘 DEG_DIV；再下一拍比较/mux。

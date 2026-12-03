@@ -29,6 +29,11 @@ module yx_a_vq_top #(
     parameter [15:0] SECTOR_COUNT = 16'd583,
     parameter integer GAP_CYC     = 5_000_000,      // 100 ms @ 50 MHz
     parameter integer SRC_MEM     = 0,              // 1 = 仿真内存源（不例化 SD）
+    // ---- P7-f：目录/播放模式 ----
+    // SRC_DIR=1: yx_a_vq_player 读目录（DIR_LBA）并驱动 reader；
+    // SRC_DIR=0: P7-e 固定 LBA 循环（旧行为，逐位不变）。
+    parameter integer SRC_DIR     = 0,
+    parameter [27:0]  DIR_LBA     = 28'd3_000_000,
     // ---- 数据链路身份（与 B 板 LOCAL_MAC/IP/PORT 对应）----
     parameter [47:0] DST_MAC  = 48'h00_0a_35_02_00_01,   // B
     parameter [31:0] DST_IP   = 32'hc0_a8_00_64,         // 192.168.0.100
@@ -66,6 +71,35 @@ module yx_a_vq_top #(
     input  wire        mem_valid,
     input  wire [7:0]  mem_data,
     output wire        mem_ready,
+
+    // ---- P7-f：去抖后的按键事件（单拍脉冲）与循环开关 ----
+    input  wire        key_next,
+    input  wire        key_prev,
+    input  wire        key_enter,
+    input  wire        key_play_pause,
+    input  wire        key_back,
+    input  wire        sw_loop,
+    input  wire        force_degraded,   // debug: mask credit updates -> DEGRADED
+
+    // ---- 目录/播放观测 + 菜单读口 ----
+    input  wire [8:0]  menu_addr,
+    output wire [7:0]  menu_data,
+    output wire        menu_we,
+    output wire [8:0]  menu_waddr,
+    output wire [7:0]  menu_wdata,
+    output wire [3:0]  pl_state,
+    output wire [3:0]  pl_sel_idx,
+    output wire [3:0]  pl_n_entries,
+    output wire        pl_paused,
+    output wire [31:0] pl_fed_bytes,
+    output wire [27:0] pl_cur_start,
+    output wire [15:0] pl_cur_sectors,
+    output wire [1:0]  pl_err,
+    output wire        pl_dir_ready,
+    output wire        pl_dir_magic_ok,
+    output wire        dbg_rd_start,
+    output wire [27:0] dbg_rd_sector,
+    output wire [15:0] dbg_rd_count,
 
     // ---- RGMII RX（credit）----
     input  wire        eth_rxc,
@@ -128,8 +162,18 @@ module yx_a_vq_top #(
     wire       src_ready;          // = !fifo_wr_full（SD 卡的流控）
     wire       snd_src_ready;      // sender 的 src_ready（125M 域消费）
     wire       sd_start;
+    wire [27:0] sd_start_sector;
+    wire [15:0] sd_sector_count;
     wire       sd_init_done;
     wire       sd_done;
+
+    // P7-f player <-> source/FIFO
+    wire       pl_req_start;
+    wire [27:0] pl_req_sector;
+    wire [15:0] pl_req_count;
+    wire       pl_src_ready;
+    wire       pl_out_valid;
+    wire [7:0] pl_out_data;
 
     wire       fifo_wr_en;
     wire [7:0] fifo_wr_data;
@@ -139,10 +183,12 @@ module yx_a_vq_top #(
     wire       fifo_rd_valid;
     wire       fifo_rd_empty;
 
-    // 写侧：SD 域（50M）。满时由 SD reader 的 stream_ready 反压。
-    assign fifo_wr_en   = src_valid && !fifo_wr_full;
-    assign fifo_wr_data = src_data;
-    assign src_ready    = !fifo_wr_full;
+    // 写侧：SD 域（50M）。SRC_DIR=0 时与原 P7-e 完全一致；
+    // SRC_DIR=1 时由 player 的精确字节流驱动（目录/段/暂停/静默）。
+    assign fifo_wr_en   = (SRC_DIR != 0) ? (pl_out_valid && !fifo_wr_full)
+                                         : (src_valid && !fifo_wr_full);
+    assign fifo_wr_data = (SRC_DIR != 0) ? pl_out_data : src_data;
+    assign src_ready    = (SRC_DIR != 0) ? pl_src_ready : !fifo_wr_full;
 
     // 读侧：125M 域，FWFT —— rd_valid=1 时 rd_data 就是当前字节。
     assign fifo_rd_en = fifo_rd_valid && snd_src_ready;
@@ -162,6 +208,80 @@ module yx_a_vq_top #(
         .rd_empty(fifo_rd_empty)
     );
 
+    // =====================================================================
+    // 1b) P7-f 目录/播放器（SRC_DIR=1）
+    // =====================================================================
+    generate
+    if (SRC_DIR != 0) begin : g_player
+        yx_a_vq_player #(
+            .DIR_LBA (DIR_LBA),
+            .GAP_CYC (GAP_CYC)
+        ) u_player (
+            .clk            (clk50),
+            .rst            (rst50),
+            .init_done      (sd_init_done),
+            .req_start      (pl_req_start),
+            .req_sector     (pl_req_sector),
+            .req_count      (pl_req_count),
+            .src_valid      (src_valid),
+            .src_data       (src_data),
+            .src_ready      (pl_src_ready),
+            .out_valid      (pl_out_valid),
+            .out_data       (pl_out_data),
+            .fifo_full      (fifo_wr_full),
+            .fifo_empty     (fifo_rd_empty),
+            .key_next       (key_next),
+            .key_prev       (key_prev),
+            .key_enter      (key_enter),
+            .key_play_pause (key_play_pause),
+            .key_back       (key_back),
+            .sw_loop        (sw_loop),
+            .state          (pl_state),
+            .sel_idx        (pl_sel_idx),
+            .n_entries      (pl_n_entries),
+            .paused         (pl_paused),
+            .fed_bytes      (pl_fed_bytes),
+            .cur_start      (pl_cur_start),
+            .cur_sectors    (pl_cur_sectors),
+            .err_code       (pl_err),
+            .dir_ready      (pl_dir_ready),
+            .dir_magic_ok   (pl_dir_magic_ok),
+            .menu_addr      (menu_addr),
+            .menu_data      (menu_data),
+            .dir_we         (menu_we),
+            .dir_waddr      (menu_waddr),
+            .dir_wdata      (menu_wdata)
+        );
+        assign dbg_rd_start  = pl_req_start;
+        assign dbg_rd_sector = pl_req_sector;
+        assign dbg_rd_count  = pl_req_count;
+    end else begin : g_player_off
+        assign pl_req_start  = 1'b0;
+        assign pl_req_sector = 28'd0;
+        assign pl_req_count  = 16'd0;
+        assign pl_src_ready  = 1'b0;
+        assign pl_out_valid  = 1'b0;
+        assign pl_out_data   = 8'd0;
+        assign pl_state      = 4'd0;
+        assign pl_sel_idx    = 4'd0;
+        assign pl_n_entries  = 4'd0;
+        assign pl_paused     = 1'b0;
+        assign pl_fed_bytes  = 32'd0;
+        assign pl_cur_start  = 28'd0;
+        assign pl_cur_sectors= 16'd0;
+        assign pl_err        = 2'd0;
+        assign pl_dir_ready  = 1'b0;
+        assign pl_dir_magic_ok = 1'b0;
+        assign menu_data     = 8'd0;
+        assign menu_we       = 1'b0;
+        assign menu_waddr    = 9'd0;
+        assign menu_wdata    = 8'd0;
+        assign dbg_rd_start  = 1'b0;
+        assign dbg_rd_sector = 28'd0;
+        assign dbg_rd_count  = 16'd0;
+    end
+    endgenerate
+
     // ---- 源选择 + SD 循环 FSM ----
     generate
     if (SRC_MEM == 0) begin : g_sd
@@ -178,8 +298,8 @@ module yx_a_vq_top #(
             .clk                     (clk50),
             .rst                     (rst50),
             .start                   (sd_start),
-            .start_sector            (START_SECTOR),
-            .sector_count            (SECTOR_COUNT),
+            .start_sector            (sd_start_sector),
+            .sector_count            (sd_sector_count),
             .stream_data             (sd_data_w),
             .stream_valid            (sd_valid_w),
             .stream_ready            (src_ready),
@@ -252,7 +372,9 @@ module yx_a_vq_top #(
             end
         end
 
-        assign sd_start = start_r;
+        assign sd_start        = (SRC_DIR != 0) ? pl_req_start : start_r;
+        assign sd_start_sector = (SRC_DIR != 0) ? pl_req_sector : START_SECTOR;
+        assign sd_sector_count = (SRC_DIR != 0) ? pl_req_count : SECTOR_COUNT;
     end else begin : g_mem
         // 仿真：TB 直接按 50M 域 valid/ready 喂字节；不例化 SD reader。
         assign sd_mosi     = 1'b0;
@@ -260,7 +382,9 @@ module yx_a_vq_top #(
         assign sd_cs_n     = 1'b1;
         assign src_data    = mem_data;
         assign src_valid   = mem_valid;
-        assign sd_start    = 1'b0;
+        assign sd_start    = (SRC_DIR != 0) ? pl_req_start : 1'b0;
+        assign sd_start_sector = (SRC_DIR != 0) ? pl_req_sector : START_SECTOR;
+        assign sd_sector_count = (SRC_DIR != 0) ? pl_req_count : SECTOR_COUNT;
         assign sd_init_done= 1'b1;
         assign sd_done     = 1'b0;
     end
@@ -277,7 +401,8 @@ module yx_a_vq_top #(
 
     wire        cr_update_cdc;
     wire [15:0] cr_room_cdc;
-    wire        snd_cr_update = inj_cr_en ? inj_cr_update : cr_update_cdc;
+    wire        snd_cr_update = inj_cr_en ? inj_cr_update :
+                                (force_degraded ? 1'b0 : cr_update_cdc);
     wire [15:0] snd_cr_room   = inj_cr_en ? inj_cr_room   : cr_room_cdc;
 
     wire [15:0] tx_short_cnt_w;

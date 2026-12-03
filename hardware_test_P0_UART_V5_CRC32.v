@@ -988,10 +988,51 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
     wire        vq_phy_cfg_done, vq_phy_cfg_skip;
     wire [15:0] vq_phy_rxcr;
 
+    // P7-f f2: keys / DIP, 73.3 MHz pixel PLL, 720p menu
+    wire        vq_key_next, vq_key_prev, vq_k1_short, vq_key_back;
+    wire        vq_sw_loop, vq_force_deg;
+    wire [3:0]  vq_pl_state, vq_pl_sel, vq_pl_nent;
+    wire        vq_menu_we;
+    wire [8:0]  vq_menu_waddr;
+    wire [7:0]  vq_menu_wdata, vq_menu_rdata;
+    wire [15:0] vq_tft_rgb;
+    wire        vq_tft_hs, vq_tft_vs, vq_tft_de;
+    wire        vq_pix_clk, vq_pix_lock;
+
+    wire        vq_in_menu  = (vq_pl_state == 4'd4);
+    wire        vq_in_play  = (vq_pl_state == 4'd5);
+    wire        vq_key_enter= vq_k1_short & vq_in_menu;
+    wire        vq_key_pp   = vq_k1_short & vq_in_play;
+
+    yx_a_key_ctrl u_vqkey (
+        .clk      (clk),
+        .rst_n    (rst_n),
+        .key0     (key_0),
+        .key1     (key_1),
+        .sw0      (sw[0]),
+        .sw1      (sw[1]),
+        .key_next (vq_key_next),
+        .key_prev (vq_key_prev),
+        .key1_short(vq_k1_short),
+        .key_back (vq_key_back),
+        .sw_loop  (vq_sw_loop),
+        .force_deg(vq_force_deg)
+    );
+
+    pll_hdmi1_4b u_vqpix (
+        .refclk  (clk),
+        .reset   (1'b0),
+        .extlock (vq_pix_lock),
+        .clk0_out(),
+        .clk1_out(vq_pix_clk),
+        .clk2_out()
+    );
+
     yx_a_vq_top #(
         .START_SECTOR (28'd3_000_000),
         .SECTOR_COUNT (16'd583),   // 297,989 B -> 583 sectors (582*512=297,984)
-        .SRC_MEM      (0)
+        .SRC_MEM      (0),
+        .SRC_DIR      (1)
     ) u_vq (
         .clk50        (clk),
         .rst_n        (rst_n),
@@ -1002,6 +1043,31 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
         .mem_valid    (1'b0),
         .mem_data     (8'd0),
         .mem_ready    (),
+        .key_next     (vq_key_next),
+        .key_prev     (vq_key_prev),
+        .key_enter    (vq_key_enter),
+        .key_play_pause(vq_key_pp),
+        .key_back     (vq_key_back),
+        .sw_loop      (vq_sw_loop),
+        .force_degraded(vq_force_deg),
+        .menu_addr    (9'd0),
+        .menu_data    (vq_menu_rdata),
+        .menu_we      (vq_menu_we),
+        .menu_waddr   (vq_menu_waddr),
+        .menu_wdata   (vq_menu_wdata),
+        .pl_state     (vq_pl_state),
+        .pl_sel_idx   (vq_pl_sel),
+        .pl_n_entries (vq_pl_nent),
+        .pl_paused    (),
+        .pl_fed_bytes (),
+        .pl_cur_start (),
+        .pl_cur_sectors(),
+        .pl_err       (),
+        .pl_dir_ready (),
+        .pl_dir_magic_ok(),
+        .dbg_rd_start (),
+        .dbg_rd_sector(),
+        .dbg_rd_count (),
         .eth_rxc      (eth_rxc),
         .eth_rxd      (eth_rxd),
         .eth_rxdv     (eth_rxdv),
@@ -1025,6 +1091,27 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
         .dbg_gmii_txd (),
         .dbg_gmii_txen()
     );
+
+    yx_a_menu u_vqmenu (
+        .clk_pix  (vq_pix_clk),
+        .rst_pix  (~rst_n | ~vq_pix_lock),
+        .clk_wr   (clk),
+        .wr_en    (vq_menu_we),
+        .wr_addr  (vq_menu_waddr),
+        .wr_data  (vq_menu_wdata),
+        .sel      (vq_pl_sel),
+        .nent     (vq_pl_nent),
+        .state    (vq_pl_state),
+        .stat_pkt (vq_tx_pkt_cnt),
+        .stat_mode(vq_cr_mode),
+        .stat_bytes(vq_tx_byte_cnt),
+        .stat_drop(16'd0),
+        .tft_rgb  (vq_tft_rgb),
+        .tft_hs   (vq_tft_hs),
+        .tft_vs   (vq_tft_vs),
+        .tft_de   (vq_tft_de),
+        .tft_bl   ()
+    );
 `else
     // Hold Ethernet PHY in reset.
     assign eth_gtxc  = 1'b0;
@@ -1039,12 +1126,22 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
     assign camera_sdat = 1'bz;
     assign camera_xclk = 1'b0;
 
+`ifdef VQ_SEND
+    // P7-f f2: VQ build drives the 720p menu straight onto the TFT.
+    assign tft_rgb = vq_tft_rgb;
+    assign tft_hs  = vq_tft_hs;
+    assign tft_vs  = vq_tft_vs;
+    assign tft_clk = vq_pix_clk;
+    assign tft_de  = vq_tft_de;
+    assign tft_bl  = 1'b1;
+`else
     assign tft_rgb = 16'd0;
     assign tft_hs  = 1'b0;
     assign tft_vs  = 1'b0;
     assign tft_clk = 1'b0;
     assign tft_de  = 1'b0;
     assign tft_bl  = 1'b0;
+`endif
 
     assign seg7_sclk = 1'b0;
     assign seg7_rclk = 1'b0;
