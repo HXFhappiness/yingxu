@@ -49,7 +49,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3')]
+    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3', 'a_soak', 'a_soak_720', 'a_soak_10', 'a_soak_bad', 'a_loop_gapneg')]
     [string]$Entry,
     [switch]$CompileOnly
 )
@@ -311,6 +311,17 @@ $Entries['a_loop_small'] = @{
     Sources  = $Entries['a_loop'].Sources
 }
 
+# ---- 入口 5g: a_loop_gapneg（P7-g2 负控：段间静默 0.4ms < 0.5ms 必须 FAIL）----
+$Entries['a_loop_gapneg'] = @{
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
+                 'P7_CREDIT', 'CREDIT_TX', 'A_LOOP')
+    Stream   = 'out\vp_720_2f.yxv2'
+    Golden   = $true
+    PlusArgs = @('+STREAM=out\vp_720_2f.yxv2', '+LOOPS=2',
+                 '+GAP_CYC=20000', '+WD=20000000')
+    Sources  = $Entries['a_loop'].Sources
+}
+
 # ---- 入口 6: mdio（Clause 22 MDIO 主机独立验收，秒级）----
 # 含 PHY 行为模型：验证帧格式逐位、读写往返、TA 释放总线。
 $Entries['mdio'] = @{
@@ -383,6 +394,67 @@ $Entries['a_player_l3'] = @{
     PlusArgs = @('+STREAM=out\vp_720_2f.yxv2', '+LOOPS=3',
                  '+GAP_CYC=2000000', '+WD=20000000',
                  '+DISK=out\vqdisk_720_2f_3.img')
+    Sources  = $Entries['a_loop'].Sources
+}
+
+# ---- entry 12: a_soak（P7-g2 真实 720p：同一 30 帧流两个条目，暂停+切段）----
+$Entries['a_soak'] = @{
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
+                 'P7_CREDIT', 'CREDIT_TX', 'A_LOOP', 'A_PLAYER', 'A_SOAK',
+                 'SOAK_GMAX_64')
+    Stream   = 'out\soak_720_0.yxv2'
+    Golden   = $false
+    Pre      = 'python -I tools\sim\soak_prep.py --tag soak_720_same --disk out\soak_720_0.yxv2 out\soak_720_0.yxv2 --play out\soak_720_0.yxv2 --disk-out out\soak_720_same.img --golden-dir out\g720'
+    PlusArgs = @('+STREAM=out\soak_720_0.yxv2', '+LOOPS=2',
+                 '+FPP=30', '+HDR_EXPECT=2', '+RESET_EXPECT=1',
+                 '+WANT_FRAMES=60', '+CP_EXPECT=3109070',
+                 '+BYTES_EXPECT=1148536', '+GAP_CYC=2000000',
+                 '+DISK=out\soak_720_same.img',
+                 '+GOLDEN_IDX=out\g720\idx.mem',
+                 '+GOLDEN_FB=out\g720\fb.mem',
+                 '+CASE=6', '+SEG_FRAMES=30',
+                 '+PAUSE_BYTE1=357977', '+PAUSE_CYC=200000',
+                 '+WD=180000000')
+    Sources  = $Entries['a_loop'].Sources
+}
+# ---- entry 12b: a_soak_10（P7-g2 阻断复现：单段 10 帧，含 f7 ch=0）----
+$Entries['a_soak_10'] = @{
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
+                 'P7_CREDIT', 'CREDIT_TX', 'A_LOOP', 'A_PLAYER', 'A_SOAK',
+                 'SOAK_GMAX_16')
+    Stream   = 'out\soak_720_10.yxv2'
+    Golden   = $false
+    Pre      = 'python -I tools\sim\soak_prep.py --tag soak_720_10one --disk out\soak_720_10.yxv2 --play out\soak_720_10.yxv2 --disk-out out\soak_720_10one.img --golden-dir out\g7210one'
+    PlusArgs = @('+STREAM=out\soak_720_10.yxv2', '+LOOPS=1',
+                 '+FPP=10', '+HDR_EXPECT=1', '+RESET_EXPECT=0',
+                 '+WANT_FRAMES=10', '+CP_EXPECT=517913',
+                 '+BYTES_EXPECT=213812', '+GAP_CYC=2000000',
+                 '+DISK=out\soak_720_10one.img',
+                 '+GOLDEN_IDX=out\g7210one\idx.mem',
+                 '+GOLDEN_FB=out\g7210one\fb.mem',
+                 '+CASE=0', '+SEG_FRAMES=10',
+                 '+WD=20000000')
+    Sources  = $Entries['a_loop'].Sources
+}
+# 兼容入口名：同一 720p 长稳用例
+$Entries['a_soak_720'] = $Entries['a_soak']
+
+# ---- 入口 12c: a_soak_bad（P7-g2 负控：KEY 索引区坏 1 bit 必须金标 FAIL）----
+$Entries['a_soak_bad'] = @{
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
+                 'P7_CREDIT', 'CREDIT_TX', 'A_LOOP', 'A_PLAYER', 'A_SOAK',
+                 'SOAK_GMAX_16')
+    Stream   = 'out\soak_720_bad.yxv2'
+    Golden   = $false
+    PlusArgs = @('+STREAM=out\soak_720_bad.yxv2', '+LOOPS=1',
+                 '+FPP=3', '+HDR_EXPECT=1', '+RESET_EXPECT=0',
+                 '+WANT_FRAMES=3', '+CP_EXPECT=114978',
+                 '+BYTES_EXPECT=162847', '+GAP_CYC=2000000',
+                 '+DISK=out\soak_720_bad1.img',
+                 '+GOLDEN_IDX=out\g720d2\idx.mem',
+                 '+GOLDEN_FB=out\g720d2\fb.mem',
+                 '+CASE=0', '+SEG_FRAMES=3',
+                 '+WD=10000000')
     Sources  = $Entries['a_loop'].Sources
 }
 

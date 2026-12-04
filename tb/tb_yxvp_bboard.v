@@ -30,6 +30,15 @@ module tb_yxvp_bboard;
     localparam BH = H/4, FB_WB = 4*W/2, FB_TOTAL = BH*FB_WB;
     localparam FBB = 2*(W/4)*(H/4);        // 帧缓冲基址 = 2×NB（与索引区不重叠）
     localparam AW = ((2*(W/4)*(H/4)) > (1<<17)) ? 19 : 17;
+`ifdef SOAK_GMAX_192
+    localparam GMAX = 192;                 // 60 帧 × 3 段（按播放顺序拼接）
+`elsif SOAK_GMAX_64
+    localparam GMAX = 64;                  // 30 帧 × 2 段
+`elsif SOAK_GMAX_16
+    localparam GMAX = 16;                  // 10 帧复现/3 帧负控（省 vvp 内存）
+`else
+    localparam GMAX = 5;
+`endif
 
     reg ref_clk = 1'b0;
     always #10 ref_clk = ~ref_clk;          // 50M
@@ -484,13 +493,34 @@ module tb_yxvp_bboard;
     reg     cr_txen_d   = 1'b0;
     reg     cr_drop_pkt = 1'b0;       // 当前包整包丢弃（保持到 txen 落下）
     wire    cr_start    = cr_gmii_txen && !cr_txen_d;
+`ifdef A_SOAK
+    // P7-g2: force a credit packet drop while the player is paused or in S_GAP.
+    integer soak_cr_pause = 0, soak_cr_gap = 0;
+    integer soak_loss_pause = 0, soak_loss_gap = 0;
+    initial begin
+        if (!$value$plusargs("CR_LOSS_PAUSE=%d", soak_cr_pause)) soak_cr_pause = 0;
+        if (!$value$plusargs("CR_LOSS_GAP=%d", soak_cr_gap))     soak_cr_gap = 0;
+    end
+    wire soak_paused_w = (u_a_top.pl_paused === 1'b1);
+    wire soak_gap_w    = (u_a_top.pl_state === 4'd7);
+    wire    cr_drop_now = ((cr_loss > 0) && ((cr_pkt_seen + 1) % cr_loss == 0)) ||
+                          (soak_cr_pause != 0 && soak_paused_w) ||
+                          (soak_cr_gap   != 0 && soak_gap_w);
+`else
     wire    cr_drop_now = (cr_loss > 0) && ((cr_pkt_seen + 1) % cr_loss == 0);
+`endif
     always @(posedge gmii_clk) begin
         cr_cyc    <= cr_cyc + 1;
         cr_txen_d <= cr_gmii_txen;
         if (cr_start)              cr_pkt_seen <= cr_pkt_seen + 1;
         if (cr_start)              cr_drop_pkt <= cr_drop_now;
         else if (!cr_gmii_txen)    cr_drop_pkt <= 1'b0;
+`ifdef A_SOAK
+        if (cr_start && cr_drop_now) begin
+            if (soak_paused_w) soak_loss_pause <= soak_loss_pause + 1;
+            if (soak_gap_w)    soak_loss_gap   <= soak_loss_gap + 1;
+        end
+`endif
     end
 
     wire cr_in_silence = (cr_silent_us >= 0) &&
@@ -647,6 +677,13 @@ module tb_yxvp_bboard;
 `ifdef A_PLAYER
     reg  a_pl_key_next  = 1'b0;
     reg  a_pl_key_enter = 1'b0;
+`ifdef A_SOAK
+    reg  a_pl_key_pp    = 1'b0;
+    reg  a_pl_key_back  = 1'b0;
+`else
+    wire a_pl_key_pp    = 1'b0;
+    wire a_pl_key_back  = 1'b0;
+`endif
     wire a_pl_rd_start;
     wire [27:0] a_pl_rd_sector;
     wire [15:0] a_pl_rd_count;
@@ -695,8 +732,8 @@ module tb_yxvp_bboard;
         .key_next     (a_pl_key_next),
         .key_prev     (1'b0),
         .key_enter    (a_pl_key_enter),
-        .key_play_pause(1'b0),
-        .key_back     (1'b0),
+        .key_play_pause(a_pl_key_pp),
+        .key_back     (a_pl_key_back),
         .sw_loop      (1'b0),
         .force_degraded(1'b0),
         .menu_addr    (9'd0),
@@ -863,18 +900,18 @@ module tb_yxvp_bboard;
     // ---- 文件金标（真实流）----
     localparam NBW = (W/4)*(H/4);          // 每窗索引字数 = NB
     reg [255:0] gidx_path, gfb_path;
-    reg [15:0] gidx_mem [0:5*NBW-1];
-    reg [31:0] gfb_mem  [0:5*FB_TOTAL-1];
+    reg [15:0] gidx_mem [0:GMAX*NBW-1];
+    reg [31:0] gfb_mem  [0:GMAX*FB_TOTAL-1];
     integer gidx_on = 0, gfb_on = 0;
     integer idx_golden_errs = 0;
     integer win_wr_cnt0 = 0, win_wr_cnt1 = 0;
     reg [1:0] rg_prev = 2'b00;
     integer gi, gfi, gwbase;
     // 分帧错误分布（YX6 排障）：igerr_cnt_f[f]=帧 f 索引窗错误数、首错偏移
-    integer igerr_cnt_f [0:5];
-    integer igerr_first_i [0:5];
-    integer gerr_cnt_f [0:5];
-    integer gerr_first_b [0:5];
+    integer igerr_cnt_f [0:GMAX-1];
+    integer igerr_first_i [0:GMAX-1];
+    integer gerr_cnt_f [0:GMAX-1];
+    integer gerr_first_b [0:GMAX-1];
     // 收口判定用：各判据布尔结果 + X/Z 违例计数 + mem 落写检查
     integer pd, pf, pb, pg, ps, px, xz_errs, pig, pce, pcp, phe, pax, pmu, pst, pm;
     integer peth;   // P4 传输层判据（仅 -DBBOARD_ETH 有实质）
@@ -1525,6 +1562,30 @@ module tb_yxvp_bboard;
     // ================= 索引窗文件金标（真实流）=================
     // region_done[w] 上升沿 = 窗 w 已整窗落 SDRAM（seq_wr v3 组屏障保证）。
     // 第 N 次写窗 w ↔ 帧 2*(N-1)+w（f0→w0、f1→w1、f2→w0、f3→w1、f4→w0）。
+`ifdef A_SOAK
+    // P7-g2 诊断：逐帧打印 ixdec/ixbuf 的帧边界与提交/渲染编号，
+    // 用于判定零变更 DELTA 帧（ch=0）的 frame_done 是否与正确帧配对。
+    always @(posedge clk100) begin
+        if (rst_n) begin
+            if (u_top.u_ixdec.frame_started)
+                $display("IXTR-STRT t=%0t fno=%0d kind=%0d commit=%0d rno=%0d ph=%0d pend=%0d",
+                         $time, u_top.u_ixdec.frame_no, u_top.u_ixdec.frame_kind,
+                         u_top.commit_no, u_top.rendered_no,
+                         u_top.u_ixbuf.phase, u_top.u_ixbuf.pend_v);
+            if (u_top.u_ixdec.frame_done)
+                $display("IXTR-DONE t=%0t fno=%0d commit=%0d rno=%0d ph=%0d pend=%0d cpi=%0d cfd=%0d",
+                         $time, u_top.u_ixdec.frame_no, u_top.commit_no,
+                         u_top.rendered_no, u_top.u_ixbuf.phase,
+                         u_top.u_ixbuf.pend_v, u_top.u_ixbuf.cp_i,
+                         u_top.u_ixbuf.cp_fd);
+            if (u_top.u_ixbuf.swap_done)
+                $display("IXTR-SWAP t=%0t commit=%0d rno=%0d act=%0d dst=%0d",
+                         $time, u_top.commit_no, u_top.rendered_no,
+                         u_top.u_ixbuf.act, u_top.u_ixbuf.dst_base);
+        end
+    end
+`endif
+
 `ifdef BBOARD_SYS
     task igold_cmp;
         input integer w;
@@ -1537,6 +1598,10 @@ module tb_yxvp_bboard;
             gfi_l = gfi % a_loop_fpp;
 `endif
             if (w == 0) win_wr_cnt0 = win_wr_cnt0 + 1; else win_wr_cnt1 = win_wr_cnt1 + 1;
+`ifdef A_SOAK
+            $display("IXTR-REGION t=%0t w=%0d gfi=%0d gfil=%0d commit=%0d rno=%0d",
+                     $time, w, gfi, gfi_l, u_top.commit_no, u_top.rendered_no);
+`endif
             gwbase = w * NBW;
             loc = 0;
             for (gi = 0; gi < NBW; gi = gi + 1) begin
@@ -1748,6 +1813,7 @@ module tb_yxvp_bboard;
     integer a_loop_loops = 3;
     integer a_loop_gap_cnt = 0;
     integer a_loop_cp_expect = 0;
+    integer gate_hdr_exp, gate_rst_exp, gate_bytes_exp, soak_tmp, prog_frames;
     integer a_loop_w, a_loop_h, a_loop_cb, a_loop_nb, a_loop_f0, a_loop_ch1;
     integer a_loop_fpp, a_loop_f1, a_loop_kind1;
 
@@ -1777,9 +1843,27 @@ module tb_yxvp_bboard;
         else
             a_loop_ch1 = a_loop_nb;       // 无 DELTA → 无 cp 交付
         a_loop_cp_expect = a_loop_loops * (a_loop_nb - a_loop_ch1);
-        $display("A-LOOP cfg: slen=%0d loops=%0d fpp=%0d gap=%0d cp_expect=%0d (NB=%0d ch1=%0d kind1=%02x)",
+        gate_hdr_exp    = a_loop_loops;
+        gate_rst_exp    = a_loop_loops - 1;
+        gate_bytes_exp  = a_loop_loops * slen;
+`ifdef A_SOAK
+        // P7-g2: a round is a fixed playback order over several independent
+        // segments, so FPP is the sum of their frame counts; hdr/reset/bytes
+        // and cp deliveries are supplied by the golden/stream inspector.
+        if ($value$plusargs("FPP=%d", soak_tmp))          a_loop_fpp = soak_tmp;
+        if ($value$plusargs("HDR_EXPECT=%d", soak_tmp))   gate_hdr_exp = soak_tmp;
+        if ($value$plusargs("RESET_EXPECT=%d", soak_tmp)) gate_rst_exp = soak_tmp;
+        if ($value$plusargs("CP_EXPECT=%d", soak_tmp))    a_loop_cp_expect = soak_tmp;
+        if ($value$plusargs("BYTES_EXPECT=%d", soak_tmp)) gate_bytes_exp = soak_tmp;
+`endif
+        prog_frames = a_loop_loops * a_loop_fpp;
+`ifdef A_SOAK
+        if ($value$plusargs("WANT_FRAMES=%d", soak_tmp)) prog_frames = soak_tmp;
+`endif
+        $display("A-LOOP cfg: slen=%0d loops=%0d fpp=%0d gap=%0d cp_expect=%0d (NB=%0d ch1=%0d kind1=%02x) hdr_exp=%0d rst_exp=%0d bytes_exp=%0d",
                  slen, a_loop_loops, a_loop_fpp, a_loop_gap, a_loop_cp_expect,
-                 a_loop_nb, a_loop_ch1, a_loop_kind1);
+                 a_loop_nb, a_loop_ch1, a_loop_kind1,
+                 gate_hdr_exp, gate_rst_exp, gate_bytes_exp);
         wait (init_done === 1'b1);
         repeat (10) @(posedge ref_clk);
         $display("A-LOOP start t=%0t", $time);
@@ -1836,7 +1920,11 @@ module tb_yxvp_bboard;
     // ================= 主控 =================
 `ifdef A_PLAYER
     // ================= P7-f f1 L3: disk image -> player -> A top =================
+`ifdef A_SOAK
+    reg [7:0] dimg [0:33554431];           // 32 MB: 720p 长段镜像
+`else
     reg [7:0] dimg [0:1048575];
+`endif
     integer dimg_n, dimg_f;
     reg [255:0] dimg_path;
     reg [31:0] pl_idx, pl_rem;
@@ -1893,6 +1981,263 @@ module tb_yxvp_bboard;
         end
     endtask
 
+`ifdef A_SOAK
+    // ================= P7-g2 soak event driver =================
+    integer soak_case = 0, soak_seg_frames = 60, soak_pause_cyc = 200000;
+    integer soak_base_commit = 0;
+    integer soak_pause_byte1 = 0, soak_pause_byte2 = 0, soak_switch_byte = 0;
+    integer soak_round, soak_i, soak_waitc, soak_f0;
+
+    task soak_ev;
+        input [127:0] op;
+        begin
+            $display("SOAK-EVENT t=%0t op=%0s seg=%0d frame=%0d bytes=%0d state=%0d commit=%0d",
+                     $time, op, u_a_top.pl_sel_idx,
+                     (commit_no - soak_base_commit) & 32'hFFFF,
+                     u_a_top.pl_fed_bytes, u_a_top.pl_state, commit_no);
+        end
+    endtask
+
+    task soak_stat;
+        input [127:0] tag;
+        begin
+            $display("SOAK-STAT t=%0t tag=%0s seg=%0d hdr_ok=%0d stream_reset=%0d commit=%0d golden=%0d igold=%0d drop=%0d cpdeliv=%0d bytes=%0d",
+                     $time, tag, u_a_top.pl_sel_idx,
+                     a_loop_hdr_ok_rises, a_loop_stream_resets, commit_no,
+                     golden_errs, idx_golden_errs, eth_drop_cnt,
+                     cp_deliv, eth_byte_cnt);
+        end
+    endtask
+
+    task soak_pp;
+        begin
+            @(posedge ref_clk); a_pl_key_pp <= 1'b1;
+            @(posedge ref_clk); a_pl_key_pp <= 1'b0;
+            @(posedge ref_clk);
+        end
+    endtask
+
+    task soak_backkey;
+        begin
+            @(posedge ref_clk); a_pl_key_back <= 1'b1;
+            @(posedge ref_clk); a_pl_key_back <= 1'b0;
+            @(posedge ref_clk);
+        end
+    endtask
+
+    task soak_wait_menu;
+        begin
+            soak_waitc = 0;
+            while ((u_a_top.pl_state !== 4'd4) && (soak_waitc < 50000000)) begin
+                @(posedge ref_clk); soak_waitc = soak_waitc + 1;
+            end
+            if (u_a_top.pl_state !== 4'd4)
+                $display("SOAK-ERR menu timeout state=%0d", u_a_top.pl_state);
+        end
+    endtask
+
+    task soak_wait_play;
+        begin
+            soak_waitc = 0;
+            while ((u_a_top.pl_state !== 4'd5) && (soak_waitc < 50000000)) begin
+                @(posedge ref_clk); soak_waitc = soak_waitc + 1;
+            end
+            if (u_a_top.pl_state !== 4'd5)
+                $display("SOAK-ERR play timeout state=%0d", u_a_top.pl_state);
+        end
+    endtask
+
+    task soak_wait_fed;
+        input integer n;
+        begin
+            soak_waitc = 0;
+            while ((u_a_top.pl_fed_bytes < n) && (soak_waitc < 50000000)) begin
+                @(posedge ref_clk); soak_waitc = soak_waitc + 1;
+            end
+        end
+    endtask
+
+    task soak_sel;
+        input integer target;
+        begin
+            soak_wait_menu;
+            while (u_a_top.pl_sel_idx != target[3:0]) pl_next;
+            pl_enter;
+            soak_wait_play;
+            soak_base_commit = commit_no;
+            soak_ev("play");
+        end
+    endtask
+
+    task soak_pause;
+        input [127:0] tag;
+        begin
+            soak_pp;
+            soak_waitc = 0;
+            while ((u_a_top.pl_paused !== 1'b1) && (soak_waitc < 2000000)) begin
+                @(posedge ref_clk); soak_waitc = soak_waitc + 1;
+            end
+            soak_f0 = u_a_top.pl_fed_bytes;
+            soak_ev(tag);
+            repeat (soak_pause_cyc) @(posedge ref_clk);
+            if (u_a_top.pl_fed_bytes === soak_f0)
+                $display("SOAK-CHK pause-feed-stable bytes=%0d", soak_f0);
+            else
+                $display("SOAK-CHK pause-FEED-CHANGED %0d -> %0d",
+                         soak_f0, u_a_top.pl_fed_bytes);
+            soak_pp;
+            soak_waitc = 0;
+            while ((u_a_top.pl_paused !== 1'b0) && (soak_waitc < 2000000)) begin
+                @(posedge ref_clk); soak_waitc = soak_waitc + 1;
+            end
+            soak_ev("resume");
+        end
+    endtask
+
+    task soak_switch;
+        input integer target;
+        begin
+            while (u_a_top.pl_sel_idx != target[3:0]) pl_next;
+            pl_enter;
+            soak_ev("switch-req");
+            soak_wait_play;
+            soak_base_commit = commit_no;
+            soak_ev("switch-play");
+        end
+    endtask
+
+    task soak_back;
+        begin
+            soak_backkey;
+            soak_ev("back-req");
+            soak_wait_menu;
+            soak_ev("menu");
+        end
+    endtask
+
+    initial begin : soak_keys
+        if (!$value$plusargs("CASE=%d", soak_case))        soak_case = 1;
+        if (!$value$plusargs("SEG_FRAMES=%d", soak_seg_frames)) soak_seg_frames = 60;
+        if (!$value$plusargs("PAUSE_CYC=%d", soak_pause_cyc))   soak_pause_cyc = 200000;
+        if (!$value$plusargs("PAUSE_BYTE1=%d", soak_pause_byte1)) soak_pause_byte1 = 0;
+        if (!$value$plusargs("PAUSE_BYTE2=%d", soak_pause_byte2)) soak_pause_byte2 = 0;
+        if (!$value$plusargs("SWITCH_BYTE=%d", soak_switch_byte)) soak_switch_byte = 0;
+
+        wait (init_done === 1'b1);
+        wait (u_a_top.pl_dir_ready === 1'b1);
+        soak_wait_menu;
+        $display("SOAK start case=%0d nent=%0d seg_frames=%0d pause1=%0d pause2=%0d swb=%0d",
+                 soak_case, u_a_top.pl_n_entries, soak_seg_frames,
+                 soak_pause_byte1, soak_pause_byte2, soak_switch_byte);
+
+        case (soak_case)
+        // 0: single segment, no injected events (blocker reproduction)
+        0: begin
+            soak_sel(0);
+            soak_wait_menu; soak_stat("single");
+        end
+        // 1: three full segments in order 2->3->1, KEY pause + DELTA pause
+        1: begin
+            soak_sel(1);
+            soak_wait_fed(soak_pause_byte1);
+            soak_pause("pause-key");
+            soak_wait_menu; soak_stat("seg1");
+            soak_sel(2);
+            soak_wait_fed(soak_pause_byte2);
+            soak_pause("pause-delta");
+            soak_wait_menu; soak_stat("seg2");
+            soak_sel(0);
+            soak_wait_menu; soak_stat("seg0");
+        end
+        // 2: same directory, three complete rounds, order 2->3->1 each round
+        2: begin
+            for (soak_round = 0; soak_round < 3; soak_round = soak_round + 1) begin
+                soak_sel(1); soak_wait_menu; soak_stat("loop-seg1");
+                soak_sel(2); soak_wait_menu; soak_stat("loop-seg2");
+                soak_sel(0); soak_wait_menu; soak_stat("loop-seg0");
+                $display("SOAK-ROUND %0d done t=%0t frames=%0d golden=%0d igold=%0d drop=%0d",
+                         soak_round, $time, frames_done, golden_errs,
+                         idx_golden_errs, eth_drop_cnt);
+            end
+        end
+        // 3: switch early (credit low) by byte offset, then switch again
+        3: begin
+            soak_sel(1);
+            soak_wait_fed(soak_switch_byte);
+            soak_switch(2);
+            soak_wait_fed(soak_switch_byte);
+            soak_switch(0);
+            soak_wait_menu; soak_stat("switch-end");
+        end
+        // 4: first switch, then a second switch request while S_DRAIN
+        4: begin
+            soak_sel(1);
+            soak_wait_fed(soak_switch_byte);
+            while (u_a_top.pl_sel_idx != 4'd2) pl_next;
+            pl_enter; soak_ev("switch1-req");
+            soak_waitc = 0;
+            while ((u_a_top.pl_state !== 4'd6) && (soak_waitc < 2000000)) begin
+                @(posedge ref_clk); soak_waitc = soak_waitc + 1;
+            end
+            soak_ev("drain");
+            for (soak_i = 0; soak_i < 3 && u_a_top.pl_sel_idx != 4'd0;
+                 soak_i = soak_i + 1) pl_next;
+            pl_enter; soak_ev("switch2-req");
+            soak_wait_play; soak_base_commit = commit_no; soak_ev("switch-done");
+            soak_wait_menu; soak_stat("drain-end");
+        end
+        // 5: BACK during play -> GAP -> MENU -> change segment -> confirm
+        5: begin
+            soak_sel(1);
+            soak_wait_fed(soak_pause_byte1);
+            soak_back;
+            soak_sel(2);
+            soak_wait_fed(soak_pause_byte2);
+            soak_back;
+            soak_sel(0);
+            soak_wait_menu; soak_stat("gap-end");
+        end
+        // 6: 720p: segment 1 full with pause, then segment 2 full
+        6: begin
+            soak_sel(0);
+            soak_wait_fed(soak_pause_byte1);
+            soak_pause("720-pause");
+            soak_wait_menu; soak_stat("720-seg0");
+            soak_sel(1);
+            soak_wait_menu; soak_stat("720-seg1");
+        end
+        // 7: wait for DEGRADED, switch, wait for credit recovery
+        7: begin
+            soak_sel(1);
+            soak_waitc = 0;
+            while ((a_loop_cr_mode == 2'd0) && (soak_waitc < 50000000)) begin
+                @(posedge ref_clk); soak_waitc = soak_waitc + 1;
+            end
+            soak_ev("degraded");
+            soak_switch(2);
+            soak_waitc = 0;
+            while ((a_loop_cr_mode != 2'd0) && (soak_waitc < 50000000)) begin
+                @(posedge ref_clk); soak_waitc = soak_waitc + 1;
+            end
+            soak_ev("credit-recovered");
+            soak_wait_menu; soak_stat("degraded-end");
+        end
+        default: begin
+            soak_sel(1);
+            soak_wait_menu; soak_stat("default");
+        end
+        endcase
+        $display("SOAK-STAT final t=%0t case=%0d frames=%0d hdr=%0d rst=%0d commit=%0d golden=%0d igold=%0d drop=%0d cp=%0d bytes=%0d",
+                 $time, soak_case, frames_done, a_loop_hdr_ok_rises,
+                 a_loop_stream_resets, commit_no, golden_errs,
+                 idx_golden_errs, eth_drop_cnt, cp_deliv, eth_byte_cnt);
+`ifdef P7_CREDIT
+        $display("SOAK-CR loss_pause=%0d loss_gap=%0d", soak_loss_pause, soak_loss_gap);
+`endif
+    end
+`endif
+
+`ifndef A_SOAK
     initial begin : pl_keys
         // Do not start a segment before the B board SDRAM/scanout is ready.
         wait (init_done === 1'b1);
@@ -1912,6 +2257,7 @@ module tb_yxvp_bboard;
         wait (u_a_top.pl_state === 4'd4);
         $display("A-PLAYER segment0 done t=%0t frm=%0d", $time, frames_done);
     end
+`endif
 `endif
 
     integer wd = 12000000;
@@ -1969,7 +2315,7 @@ module tb_yxvp_bboard;
             $readmemh(gfb_path, gfb_mem);
             gfb_on = 1;
         end
-        for (k = 0; k < 6; k = k + 1) begin
+        for (k = 0; k < GMAX; k = k + 1) begin
             igerr_cnt_f[k] = 0; igerr_first_i[k] = -1;
             gerr_cnt_f[k] = 0; gerr_first_b[k] = -1;
         end
@@ -2118,8 +2464,8 @@ module tb_yxvp_bboard;
         // ★ 收尾条件：等 5 帧渲染完成（frames_done*BH），并保证显示已覆盖
         //   至少 720 行有效遍；不能用 ax_lines 单独触发（会早退，实测只跑 3 帧）
         `ifdef A_LOOP
-        while (cyc < wd && (frames_done < a_loop_loops*a_loop_fpp ||
-                            bands_scanned < a_loop_loops*a_loop_fpp*BH || ax_lines < H)) begin
+        while (cyc < wd && (frames_done < prog_frames ||
+                            bands_scanned < prog_frames*BH || ax_lines < H)) begin
 `else
         while (cyc < wd && (frames_done < 5 || bands_scanned < 5*BH || ax_lines < H)) begin
 `endif
@@ -2192,8 +2538,8 @@ module tb_yxvp_bboard;
         // ---- 收口判定 2：逐条判据打印实际值（FAIL 可定位到条）----
         // 判据严格强于旧版（旧版仅 scan_errs==0 && disp_errs==0 && frames_done>=5）
 `ifdef A_LOOP
-        want_frames = a_loop_loops*a_loop_fpp;  // 每轮帧数从流头 nframe 解析
-        want_bands  = a_loop_loops*a_loop_fpp*BH;
+        want_frames = prog_frames;             // 每轮帧数从流头 nframe 解析（SOAK 可覆盖）
+        want_bands  = prog_frames*BH;
         cp_expect_v = a_loop_cp_expect;        // LOOPS × (NB − ch1)，ch1 从流头解析
 `else
         want_frames = 5;
@@ -2227,7 +2573,7 @@ module tb_yxvp_bboard;
 `ifdef A_LOOP
         // A_LOOP：A 顶层把同一段流播 LOOPS 轮 → 期望字节数 = LOOPS*slen。
         peth = (eth_ok_cnt == a_tx_pkt) && (eth_drop_cnt == 0) &&
-               (eth_byte_cnt == a_loop_loops*slen);
+               (eth_byte_cnt == gate_bytes_exp);
 `else
 `ifdef P6_E2E
         // ★ P6：分片长度由 A 发送器决定（FRAG_LEN=1472），而 e_npkt 是按 TB 自己
@@ -2253,8 +2599,8 @@ module tb_yxvp_bboard;
         // ---- A_LOOP 专属判据（不放松既有判据，是在其上追加）----
         //   循环重同步：hdr_ok 每轮 1 次；stream_reset 只在第 2/3 轮的 "YXV2"
         //   全 4 字节校验通过时打拍 → 2 次。commit_no 必须 1→6 单调。
-        paloop = (a_loop_hdr_ok_rises == a_loop_loops) &&
-                 (a_loop_stream_resets == a_loop_loops - 1) &&
+        paloop = (a_loop_hdr_ok_rises == gate_hdr_exp) &&
+                 (a_loop_stream_resets == gate_rst_exp) &&
                  (a_loop_commit_nonmono == 0) &&
                  // ★ B 的 commit_no 从 16'hFFFF 递增，首帧提交后为 0；
                  //   6 次提交 → 0..5（任务口径的 1..6 是提交序号）。
@@ -2262,10 +2608,10 @@ module tb_yxvp_bboard;
                  (a_loop_cr_mode_bad == 0) &&
                  (a_cr_timeout == 1'b0);
         $display("GATE-ALOOP hdr_ok=%0d(want %0d:%s) stream_reset=%0d(want %0d:%s) commit=%0d(want %0d:0-based:%s) nonmono=%0d(want 0:%s) cr_mode_bad=%b(want 0:%s) cr_to=%b(want 0:%s) a_frm=%0d",
-                 a_loop_hdr_ok_rises, a_loop_loops,
-                 (a_loop_hdr_ok_rises == a_loop_loops)?"OK":"BAD",
-                 a_loop_stream_resets, a_loop_loops-1,
-                 (a_loop_stream_resets == a_loop_loops-1)?"OK":"BAD",
+                 a_loop_hdr_ok_rises, gate_hdr_exp,
+                 (a_loop_hdr_ok_rises == gate_hdr_exp)?"OK":"BAD",
+                 a_loop_stream_resets, gate_rst_exp,
+                 (a_loop_stream_resets == gate_rst_exp)?"OK":"BAD",
                  commit_no, want_frames-1,
                  (commit_no == want_frames-1)?"OK":"BAD",
                  a_loop_commit_nonmono, (a_loop_commit_nonmono == 0)?"OK":"BAD",
@@ -2295,8 +2641,8 @@ module tb_yxvp_bboard;
         $display("GATE-ETH ok=%0d(want %0d=A.pkt:%s) drop=%0d(want 0:%s) bytes=%0d(want %0d=%0d*len:%s) a_bytes=%0d",
                  eth_ok_cnt, a_tx_pkt, (eth_ok_cnt == a_tx_pkt)?"OK":"BAD",
                  eth_drop_cnt, (eth_drop_cnt == 0)?"OK":"BAD",
-                 eth_byte_cnt, a_loop_loops*slen, a_loop_loops,
-                 (eth_byte_cnt == a_loop_loops*slen)?"OK":"BAD",
+                 eth_byte_cnt, gate_bytes_exp, a_loop_loops,
+                 (eth_byte_cnt == gate_bytes_exp)?"OK":"BAD",
                  a_tx_byte);
 `else
 `ifdef P6_E2E
