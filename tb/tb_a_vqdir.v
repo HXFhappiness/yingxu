@@ -25,6 +25,7 @@ module tb_a_vqdir;
     reg        wr_en   = 1'b0;
     reg [8:0]  wr_addr = 9'd0;
     reg [7:0]  wr_data = 8'd0;
+    reg        rd_en   = 1'b0;
     reg [8:0]  rd_addr = 9'd0;
     wire [7:0] rd_data;
     wire ready, magic_ok;
@@ -35,7 +36,7 @@ module tb_a_vqdir;
     yx_a_vqdir u_dir (
         .clk(clk), .rst(rst),
         .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data), .parse(1'b0),
-        .rd_addr(rd_addr), .rd_data(rd_data),
+        .rd_en(rd_en), .rd_addr(rd_addr), .rd_data(rd_data),
         .ready(ready), .magic_ok(magic_ok), .ver(ver),
         .n_entries(n_entries), .ent_size(ent_size), .err_code(err_code)
     );
@@ -67,30 +68,47 @@ module tb_a_vqdir;
 
     reg [31:0] v32;
     reg [15:0] v16;
+    integer rb_i, rb_bad;
+    reg [7:0] rb_v;
+
+    // BRAM read: one-cycle latency; sample after the clock edge.
+    task rd_byte;
+        input  [8:0] a;
+        output [7:0] d;
+        begin
+            @(negedge clk);
+            rd_en   = 1'b1;
+            rd_addr = a;
+            @(posedge clk);
+            #1 d = rd_data;
+            @(negedge clk);
+            rd_en   = 1'b0;
+        end
+    endtask
 
     task check_entry;
         input [3:0] idx;
         input [31:0] exp_start;
         input [15:0] exp_cnt;
         input [31:0] exp_len;
-        integer b;
+        reg [7:0] rb;
         begin
             // name non-zero and printable
-            rd_addr = 9'd32 + {idx, 5'b0}; #1;
-            chk((rd_data >= 8'h20) && (rd_data <= 8'h7E), "entry name[0] printable");
+            rd_byte(9'd32 + {idx, 5'b0}, rb);
+            chk((rb >= 8'h20) && (rb <= 8'h7E), "entry name[0] printable");
             // start u32
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd16; #1; v32[7:0]   = rd_data;
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd17; #1; v32[15:8]  = rd_data;
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd18; #1; v32[23:16] = rd_data;
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd19; #1; v32[31:24] = rd_data;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd16, rb); v32[7:0]   = rb;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd17, rb); v32[15:8]  = rb;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd18, rb); v32[23:16] = rb;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd19, rb); v32[31:24] = rb;
             chk(v32 === exp_start, "entry start_sector");
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd20; #1; v16[7:0]  = rd_data;
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd21; #1; v16[15:8] = rd_data;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd20, rb); v16[7:0]  = rb;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd21, rb); v16[15:8] = rb;
             chk(v16 === exp_cnt, "entry sector_count = ceil(len/512)");
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd24; #1; v32[7:0]   = rd_data;
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd25; #1; v32[15:8]  = rd_data;
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd26; #1; v32[23:16] = rd_data;
-            rd_addr = 9'd32 + {idx, 5'b0} + 9'd27; #1; v32[31:24] = rd_data;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd24, rb); v32[7:0]   = rb;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd25, rb); v32[15:8]  = rb;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd26, rb); v32[23:16] = rb;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd27, rb); v32[31:24] = rb;
             chk(v32 === exp_len, "entry byte_len");
         end
     endtask
@@ -113,8 +131,8 @@ module tb_a_vqdir;
         repeat (2) @(posedge clk);
 
         wr_sector;
-        // parse fires one cycle after the 512th write
-        repeat (4) @(posedge clk);
+        // parse scans the 7-byte header from the BRAM (1-cycle read each)
+        repeat (30) @(posedge clk);
         chk(ready === 1'b1, "ready after 512 B");
         chk(magic_ok === 1'b1, "magic YXVQ ok");
         chk(ver === 8'd1, "version == 1");
@@ -126,10 +144,23 @@ module tb_a_vqdir;
         check_entry(4'd1, 32'd3_000_584, 16'd306, 32'd156_388);
         check_entry(4'd2, 32'd3_000_890, 16'd80,  32'd40_548);
 
+        // ---- full 512 B readback from the BRAM: byte-for-byte ----
+        rb_bad = 0;
+        for (rb_i = 0; rb_i < 512; rb_i = rb_i + 1) begin
+            rd_byte(rb_i[8:0], rb_v);
+            if (rb_v !== sec[rb_i]) begin
+                rb_bad = rb_bad + 1;
+                if (rb_bad < 6)
+                    $display("  RB-MISMATCH addr=%0d got=%02h exp=%02h",
+                             rb_i, rb_v, sec[rb_i]);
+            end
+        end
+        chk(rb_bad === 0, "512 B readback byte-exact");
+
         // ---- bad magic: rewrite the sector with 'X' at offset 0 ----
         sec[0] = 8'h58;   // 'X'
         wr_sector;
-        repeat (4) @(posedge clk);
+        repeat (30) @(posedge clk);
         chk(ready === 1'b1, "ready still asserts on bad magic (no hang)");
         chk(magic_ok === 1'b0, "bad magic reported");
         chk(err_code === 2'd1, "err_code == 1 (magic)");

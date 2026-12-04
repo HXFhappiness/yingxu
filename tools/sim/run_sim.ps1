@@ -343,7 +343,8 @@ $Entries['a_vqdir'] = @{
     PlusArgs = @('+DISK=out\vqdisk_test.img')
     Sources  = @(
         'tb\tb_a_vqdir.v',
-        "$VP\yx_a_vqdir.v"
+        "$VP\yx_a_vqdir.v",
+        "$BSHM\EG_LOGIC_BRAM.v"
     )
 }
 
@@ -355,7 +356,8 @@ $Entries['a_player'] = @{
     Sources  = @(
         'tb\tb_a_player.v',
         "$VP\yx_a_vq_player.v",
-        "$VP\yx_a_vqdir.v"
+        "$VP\yx_a_vqdir.v",
+        "$BSHM\EG_LOGIC_BRAM.v"
     )
 }
 

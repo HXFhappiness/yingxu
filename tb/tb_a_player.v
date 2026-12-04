@@ -108,6 +108,14 @@ module tb_a_player;
     wire [1:0] err;
     wire drdy, dmagic;
     wire [7:0] mdata;
+    wire        menu_we;
+    wire [8:0]  menu_waddr;
+    wire [7:0]  menu_wdata;
+
+    // menu-side RAM model: written byte-by-byte by the player's S_COPY state
+    reg [7:0] mram [0:511];
+    always @(posedge clk)
+        if (menu_we) mram[menu_waddr] <= menu_wdata;
 
     yx_a_vq_player #(.DIR_LBA(BASE), .GAP_CYC(GAP_CYC)) u_player (
         .clk(clk), .rst(rst), .init_done(1'b1),
@@ -120,7 +128,8 @@ module tb_a_player;
         .state(state), .sel_idx(sel), .n_entries(nent),
         .paused(paused), .fed_bytes(fed), .cur_start(cstart), .cur_sectors(csectors),
         .err_code(err), .dir_ready(drdy), .dir_magic_ok(dmagic),
-        .menu_addr(9'd0), .menu_data(mdata)
+        .menu_addr(9'd0), .menu_data(mdata),
+        .dir_we(menu_we), .dir_waddr(menu_waddr), .dir_wdata(menu_wdata)
     );
 
     // ---------------- source sector model ----------------
@@ -217,6 +226,7 @@ module tb_a_player;
     endtask
 
     integer f0, f_saved;
+    integer menu_bad, mi;
 
     initial begin
         $display("=== tb_a_player: L2 player FSM (empty_dir=%0d GAP=%0d) ===", empty_dir, GAP_CYC);
@@ -228,6 +238,18 @@ module tb_a_player;
         chk(state === S_MENU, "reaches MENU after directory load");
         chk(drdy === 1'b1 && dmagic === 1'b1, "directory magic ok");
         chk(nent === (empty_dir ? 4'd0 : 4'd3), "n_entries");
+
+        // Menu RAM copy is done before S_MENU; compare all 512 bytes.
+        repeat (3) @(posedge clk);
+        menu_bad = 0;
+        for (mi = 0; mi < 512; mi = mi + 1)
+            if (mram[mi] !== disk[mi]) begin
+                menu_bad = menu_bad + 1;
+                if (menu_bad < 4)
+                    $display("  MENU-MISMATCH addr=%0d got=%02h exp=%02h",
+                             mi, mram[mi], disk[mi]);
+            end
+        chk(menu_bad === 0, "menu copy 512 B byte-exact");
 
         if (empty_dir) begin
             f0 = fwd_n;

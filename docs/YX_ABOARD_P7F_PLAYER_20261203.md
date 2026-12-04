@@ -13,7 +13,8 @@ B 板 RTL / `IO_b.adc` / `timing_b*.sdc` 一行未动。
 | f1 | L1 `tb_a_vqdir`、L2 `tb_a_player` | ALL PASS |
 | f2 | 720p 菜单 + 按键短/长按 + 状态栏 | GATE-MENU ALL PASS |
 | L3 | 播放器 → A 顶层 → B 全链路（3 段切段） | **ALL PASS** |
-| 回归 | `SRC_DIR=0` 旧 a_loop / p7_credit 六档 / 7 入口 / A 板 TD | **全部 PASS**（§7.5/§8） |
+| P7-g1 | 目录改单块 9K BRAM + 按需同步读 + 菜单逐字节回写 | 完成；LUT 67.74%、SWNS +0.222 |
+| 回归 | `SRC_DIR=0` 旧 a_loop / p7_credit 六档 / 7 入口 / A 板 TD | **全部 PASS**（§7.5/§7.6/§8） |
 
 ---
 
@@ -53,16 +54,24 @@ B 板 RTL / `IO_b.adc` / `timing_b*.sdc` 一行未动。
 
 ---
 
-## 3. `yx_a_vqdir`（L1 被测单元）
+## 3. `yx_a_vqdir`（L1 被测单元，P7-g1 BRAM 化）
 
-512×8 RAM + 写口 + 组合读口。第 512 个字节写入后一拍自动解析（也支持显式
-`parse` 脉冲），校验 magic/ver/ent/n_entries。
+**P7-g1**：存储改成一块 **`EG_LOGIC_BRAM`（`IMPLEMENT="9K"`，512×8）**。
+TD 在这套流程里把 RTL 推断的小 RAM 一律映射成分布式 RAM（AFIFO 文件头已有
+实测结论），所以直接例化原语；512×8 只占 1 块 9K。A 口 50 MHz 写，B 口
+50 MHz 同步读，`rd_data` 比 `rd_addr` **晚 1 拍**。读口在模块内二选一：
+解析器扫描头 7 字节时用内部地址，其余时间用外部 `rd_en/rd_addr`。
+
+第 512 个字节写入后（也支持显式 `parse` 脉冲），解析器从 BRAM 顺序读
+`0..6` 头字节（每拍 1 字节），校验 magic/ver/ent/n_entries。新目录第一个
+字节（`wr_addr==0`）立即清 `ready`，避免上一份目录的 ready 被误用。
 
 - 错误码：0 正常，1 magic，2 ver/ent，3 n_entries>15。
 - **任何错误 `ready` 仍然拉高**，调用方进 `S_ERR`，不会死等。
 - L1 `tb_a_vqdir`：写真实镜像前 512 B，逐字段核对 3 个条目（start/count/byte_len），
-  再把 magic 改成 `'X'` 重写，验证 `err=1` 且 `ready=1`。
-  结果：`GATE-AVQDIR checks=22 errs=0`。
+  **新增 512 B 从 BRAM 逐字节回读比对**，再把 magic 改成 `'X'` 重写，
+  验证 `err=1` 且 `ready=1`。
+  结果：`GATE-AVQDIR checks=23 errs=0`（原有 22 条 + 回读 1 条）。
 
 ---
 
@@ -71,14 +80,14 @@ B 板 RTL / `IO_b.adc` / `timing_b*.sdc` 一行未动。
 50 MHz；状态：
 
 ```
-S_LOAD -> S_DIR -> S_DIRCHK -> S_MENU -> S_FETCH -> S_PLAY -> S_DRAIN -> S_GAP
-                                                        ^                 |
-                                                        +---- 循环/切段 --+
+S_LOAD -> S_DIR -> S_DIRCHK -> S_COPY -> S_MENU -> S_FETCH -> S_PLAY -> S_DRAIN -> S_GAP
+                                                              ^                 |
+                                                              +---- 循环/切段 --+
 ```
 
 | 事件 | 行为 |
 |---|---|
-| 上电 | 读 1 扇区目录（DIR_LBA）→ 解析 → MENU |
+| 上电 | 读 1 扇区目录（DIR_LBA）→ 解析 → 512 B 从 BRAM 逐字节写入菜单 RAM → MENU |
 | NEXT/PREV | `sel` 在 `0..n-1` 回绕；PLAY 中也只改选择 |
 | ENTER（MENU） | 取条目字段 → 起该段 |
 | ENTER（PLAY） | 切段：丢弃当前请求剩余 → 取新条目 → 等 FIFO 空 + GAP → 起新段 |
@@ -100,6 +109,9 @@ S_LOAD -> S_DIR -> S_DIRCHK -> S_MENU -> S_FETCH -> S_PLAY -> S_DRAIN -> S_GAP
   `S_DRAIN`（L2 在切段边界核对过最后一个字节）。
 - **不重帧**：暂停/恢复只停流，不产生新的 `'Y'`；sender 的 `restart_hdr` 只在
   下一段首字节触发。
+- **目录读时序（P7-g1）**：`S_COPY` 和 `S_FETCH` 的第一拍只发 BRAM 读地址，
+  第二拍才消费数据（各有一个 warm 拍）；之后地址比消费字节提前 1 拍，
+  保证 512 B 拷贝和 12 B 条目字段都不重不漏。
 
 ### 4.2 L2 结果（`tb_a_player`，3 段小镜像）
 
@@ -108,11 +120,12 @@ S_LOAD -> S_DIR -> S_DIRCHK -> S_MENU -> S_FETCH -> S_PLAY -> S_DRAIN -> S_GAP
 `sw_loop` 重播、`sw_loop=0` 回 MENU、空目录不进 PLAY。
 
 ```
-GATE-APLAYER checks=23 errs=0 fwd=3406 seg_starts=5 gap_min=100057
+GATE-APLAYER checks=24 errs=0 fwd=3405 seg_starts=5 gap_min=100058
 === TB-SUMMARY: ALL PASS ===
 ```
 
-空目录（`+EMPTY=1`）：`checks=6 errs=0`，`ENTER` 后 20k 拍仍 MENU、零字节。
+其中新增的第 24 条是“菜单 RAM 512 B 拷贝逐字节一致”（`S_COPY` 路径）。
+空目录（`+EMPTY=1`）：`checks=7 errs=0`，`ENTER` 后 20k 拍仍 MENU、零字节。
 
 ---
 
@@ -176,9 +189,9 @@ GATE-MENU checks=5 errs=0
 
 | 用例 | 结果 |
 |---|---|
-| `a_vqdir` | ALL PASS（22 checks） |
-| `a_player` | ALL PASS（23 checks，gap_min=100,057） |
-| `a_player +EMPTY=1` | ALL PASS（6 checks） |
+| `a_vqdir` | ALL PASS（23 checks，含 512 B BRAM 回读） |
+| `a_player` | ALL PASS（24 checks，含菜单 RAM 512 B 拷贝，gap_min=100,058） |
+| `a_player +EMPTY=1` | ALL PASS（7 checks） |
 | `a_menu` | ALL PASS（GATE-MENU 5 checks） |
 
 ### 7.2 `SRC_DIR=0` 旧行为
@@ -198,7 +211,8 @@ L3 首轮实测只有全局帧 0/1 的 golden 错、从第 7 带起）。
 序列：MENU → 选第 2 段 → 播 → 段尾 MENU → 选第 3 段 → 播 → MENU → 选第 1 段 → 播。
 每次段间由播放器保证 FIFO 空 + 40 ms 静默。判据复用 a_loop 的 GATE：
 `hdr_ok=3 / stream_reset=2 / commit=5 (0-based) / frames_done=6 / bands=1080 /
-golden=0 / scan=0 / igold=0 / drop=0 / bytes=469164`。
+golden=0 / scan=0 / igold=0 / drop=0 / bytes=469164`。**P7-g1 目录 BRAM 化后
+复跑，上述数字逐项相同，`cpdeliv=171015` 也不变。**
 
 ```
 GATE-ALOOP hdr_ok=3(want 3:OK) stream_reset=2(want 2:OK) commit=5(want 5:OK)
@@ -235,6 +249,28 @@ GATE-ETH ok=324(want 324) drop=0 bytes=469164(want 469164) a_bytes=469164
 > 六档 p7 全部带金标，`drop=0`，E2ETX 与 P7-e2 基线逐位相同（除 cap0rel/silent20
 > 的延迟量）。
 
+### 7.6 P7-g1 最终回归（当前 RTL 重编，串行）
+
+P7-g1 只改目录存储/读取路径与菜单回写；为排除 RTL 变化，`p7_credit` 用当前
+RTL 重新编译后跑 default，再用同一 vvp 跑其余五档（均带金标）：
+
+| 用例 | 判别点/结果 |
+|---|---|
+| p7 default | 206 包 / 297,989 B / `E2ETX=4,920,750` / drop=0，**ALL PASS** |
+| p7 cap0rel | 206 包 / 297,989 B / `E2ETX=5,179,750` / drop=0，**ALL PASS** |
+| p7 cap4096 | 206 包 / 297,989 B / `E2ETX=4,920,750` / drop=0，**ALL PASS** |
+| p7 cap8192 | 206 包 / 297,989 B / `E2ETX=4,920,750` / drop=0，**ALL PASS** |
+| p7 loss7 | 206 包 / 297,989 B / `E2ETX=4,920,750` / drop=0，**ALL PASS** |
+| p7 silent20 | 206 包 / 297,989 B / `E2ETX=6,707,374` / drop=0，**ALL PASS** |
+| p6_e2e | 206 包 / 297,989 B / `E2ETX=16,494,210` / drop=0，**ALL PASS** |
+| B bboard_key / bboard_sys / bboard_sys_eth / eth_stress / eth_rx | **5/5 ALL PASS** |
+| `SRC_DIR=0` a_loop 3 圈 | 324 pkt / 469,164 B / cpdeliv=171,015 / hdr_ok=3 / rst=2 / frames=6 / golden=0，**ALL PASS** |
+| L3 三段（A_PLAYER） | hdr_ok=3 / stream_reset=2 / commit=5 / frames=6 / golden=0 / drop=0 / cpdeliv=171,015，**ALL PASS** |
+
+> 7 入口口径 = **7/7 ALL PASS**（bboard_key / p6_e2e / p7 default / bboard_sys /
+> bboard_sys_eth / eth_stress / eth_rx，2026-12-04 06:21–08:13）。六档 p7 均带
+> 金标，`drop=0`，E2ETX 与 P7-e2 基线逐位相同（除 cap0rel/silent20 的延迟量）。
+
 ---
 
 ## 8. A 板 TD（route only）
@@ -249,12 +285,34 @@ GATE-ETH ok=324(want 324) drop=0 bytes=469164(want 469164) a_bytes=469164
 | pr20 | 菜单 3 级流水 + 常量阈值几何 | **−0.040** | **+1.345** | −0.040 | 0 |
 | pr21 | sender：`src_data_q` 拆 done_is_y、`nb32_r→mb` 拆一拍（播放器仍未进网表） | **+0.101** | +0.747 | +0.283 | 0 |
 | pr22 | A 顶层 `u_vq.SRC_DIR=1`（**播放器/目录进网表**，最终构建） | **+0.126** | **+0.969** | **+0.126** | 0 |
+| pr23 | P7-g1：目录 512×8 → 单块 9K BRAM（`u_dir` 1,401 LUT → 107） | **+0.222** | **+0.965** | **+0.222** | 0 |
 
 pr22 逐域：clk0 50M +4.495 / clk1 73.3M(HDMI) +0.467 / clk2 **125M TX +0.126** /
 clk3 125M RX +0.254 / clk4 100M +0.653 / clk5 **73.3M(u_vqpix) +0.969** /
 clk6 366M +0.148；STNS 0.000。
 资源：LUT **14,696**（P7-e2 11,269，**+3,427**）、bram32k 4/16、bram9k 26、
 DSP 3、IO 124。未 bitgen、未烧录。
+
+pr23 逐域（按网表时钟名）：50M +3.289 / 73.3M(HDMI) +0.458 / **125M TX +0.222** /
+125M RX +0.425 / 100M +1.128 / **73.3M(u_vqpix) +0.965** / 366.65M +0.677；
+STNS/HTNS 0.000。全局 **SWNS +0.222 / HWNS +0.086**，USR-8225=0，无新增时钟/
+异步组，BRAM32K 仍 4/16。
+
+P7-g1 资源对比：
+
+| 项 | pr22 | pr23 | 变化 |
+|---|---|---|---|
+| LUT | 14,696（74.98%） | **13,277（67.74%）** | **−1,419（−9.65%）** |
+| REG | 8,949 | **6,873** | −2,076 |
+| LE | 16,762 | **14,356** | −2,406 |
+| bram9k | 26 | **27** | **+1** |
+| bram32k | 4 | 4 | 0 |
+| `u_dir` LE / LUT / seq / BRAM | 2,203 / 1,401 / 2,017 / 0 | **110 / 107 / 71 / 1** | LUT −1,294 |
+| `u_player`（含 u_dir）LE / LUT / seq / BRAM | 3,655 / 2,706 / 2,381 / 0 | **787 / 657 / 413 / 1** | LUT −2,049 |
+
+LUT 已到 **67.74% ≤70%**，满足停止条件（本轮不启动菜单迁 B）。
+默认构建（不定义 `VQ_SEND`）：当前 top 与 `ee79e70` 的 `iverilog -E` 输出
+忽略空行后**逐字节相同**。
 
 默认构建（不定义 `VQ_SEND`）：对 HEAD `5116ee6` 与当前 `hardware_test_P0_UART_V5_CRC32.v`
 做 `iverilog -E` 预处理比对，忽略空行后**逐字节相同**（新增的 key/menu/player/TFT

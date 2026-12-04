@@ -88,6 +88,7 @@ module yx_a_vq_player #(
     localparam [3:0] S_DRAIN = 4'd6;
     localparam [3:0] S_GAP = 4'd7;
     localparam [3:0] S_ERR = 4'd8;
+    localparam [3:0] S_COPY = 4'd9;
 
     reg [3:0]  st;
     reg [3:0]  sel, nent;
@@ -106,8 +107,13 @@ module yx_a_vq_player #(
     reg [3:0]  fstep;
     reg [95:0] fshift;
     reg        fetch_switch;   // 1: came from a playback switch
+    reg        fetch_warm;     // first S_FETCH cycle: BRAM read latency bubble
     reg        switch_pending;
     reg        back_after_gap;
+
+    // directory -> menu copy (512 bytes read from BRAM, written to menu RAM)
+    reg [8:0]  copy_idx;
+    reg        copy_warm;      // first S_COPY cycle: BRAM read latency bubble
 
     // gap
     reg [31:0] gap_cnt;
@@ -121,6 +127,7 @@ module yx_a_vq_player #(
     wire [7:0]  dir_wr_data;
     wire [7:0]  dir_rd_data;
     wire [8:0]  dir_rd_addr;
+    wire        dir_rd_en;
     wire        d_ready, d_magic;
     wire [7:0]  d_ver, d_ent;
     wire [3:0]  d_nent;
@@ -129,9 +136,6 @@ module yx_a_vq_player #(
     assign dir_wr_en   = (st == S_DIR) && src_valid && src_ready && (acc < 32'd512);
     assign dir_wr_addr = acc[8:0];
     assign dir_wr_data = src_data;
-    assign dir_we      = dir_wr_en;
-    assign dir_waddr   = dir_wr_addr;
-    assign dir_wdata   = dir_wr_data;
 
     yx_a_vqdir u_dir (
         .clk       (clk),
@@ -140,6 +144,7 @@ module yx_a_vq_player #(
         .wr_addr   (dir_wr_addr),
         .wr_data   (dir_wr_data),
         .parse     (1'b0),
+        .rd_en     (dir_rd_en),
         .rd_addr   (dir_rd_addr),
         .rd_data   (dir_rd_data),
         .ready     (d_ready),
@@ -150,10 +155,28 @@ module yx_a_vq_player #(
         .err_code  (d_err)
     );
 
-    // Fetch reads entry bytes +16..+27 of the selected 32 B entry.
-    wire [8:0] ent_base = 9'd32 + {sel, 5'b0};
-    assign dir_rd_addr  = (st == S_FETCH) ? (ent_base + 9'd16 + {5'd0, fstep}) : menu_addr;
+    // Fetch reads entry bytes +16..+27 of the selected 32 B entry. The BRAM
+    // read is one cycle behind the address: during the warm cycle the address
+    // is the first byte; afterwards the address runs one byte ahead of the
+    // byte being shifted in.
+    wire [8:0] ent_base   = 9'd32 + {sel, 5'b0};
+    wire [8:0] fetch_addr = ent_base + 9'd16 + {5'd0, fstep} +
+                            (fetch_warm ? 9'd0 : 9'd1);
+    wire [8:0] copy_raddr = copy_idx + (copy_warm ? 9'd0 : 9'd1);
+    assign dir_rd_addr  = (st == S_FETCH) ? fetch_addr :
+                          (st == S_COPY)  ? copy_raddr : menu_addr;
+    // The parser owns the read port during S_DIRCHK (internal mux in vqdir);
+    // all other states use the external port (fetch / menu copy / menu debug).
+    assign dir_rd_en    = (st != S_DIR) && (st != S_DIRCHK);
     assign menu_data    = dir_rd_data;
+
+    // P7-g1: the menu RAM is filled from the directory BRAM, one byte per
+    // cycle, after the header has been validated. This keeps the menu's
+    // clk_wr/wr_en/wr_addr/wr_data interface unchanged and avoids any
+    // cross-domain combinational read.
+    assign dir_we       = (st == S_COPY) && !copy_warm;
+    assign dir_waddr    = copy_idx;
+    assign dir_wdata    = dir_rd_data;
 
     // --- source / output handshake -----------------------------------------
     wire in_play  = (st == S_PLAY);
@@ -208,6 +231,9 @@ module yx_a_vq_player #(
             fstep         <= 4'd0;
             fshift        <= 96'd0;
             fetch_switch  <= 1'b0;
+            fetch_warm    <= 1'b0;
+            copy_idx      <= 9'd0;
+            copy_warm     <= 1'b0;
             switch_pending<= 1'b0;
             back_after_gap<= 1'b0;
             gap_cnt       <= 32'd0;
@@ -246,9 +272,11 @@ module yx_a_vq_player #(
                         st <= S_ERR;
                     end
                     else begin
-                        nent <= d_nent;
-                        sel  <= 4'd0;
-                        st   <= S_MENU;
+                        nent      <= d_nent;
+                        sel       <= 4'd0;
+                        copy_idx  <= 9'd0;
+                        copy_warm <= 1'b1;
+                        st        <= S_COPY;
                     end
                 end
             end
@@ -262,12 +290,31 @@ module yx_a_vq_player #(
                     fetch_switch <= 1'b0;
                     fstep        <= 4'd0;
                     fshift       <= 96'd0;
+                    fetch_warm   <= 1'b1;
                     st           <= S_FETCH;
                 end
             end
             // -------------------------------------------------------------
+            // Copy the validated 512 B directory from the BRAM into the menu's
+            // own clock-domain RAM, one byte per cycle (1-cycle read latency).
+            S_COPY: begin
+                if (copy_warm) begin
+                    copy_warm <= 1'b0;
+                end
+                else if (copy_idx == 9'd511) begin
+                    st <= S_MENU;
+                end
+                else begin
+                    copy_idx <= copy_idx + 9'd1;
+                end
+            end
+            // -------------------------------------------------------------
             S_FETCH: begin
-                if (fstep < 4'd12) begin
+                if (fetch_warm) begin
+                    // First cycle after entry only issues the BRAM read.
+                    fetch_warm <= 1'b0;
+                end
+                else if (fstep < 4'd12) begin
                     fshift <= {fshift[87:0], dir_rd_data};
                     fstep  <= fstep + 4'd1;
                 end
@@ -361,6 +408,7 @@ module yx_a_vq_player #(
                 if (acc >= req_total) begin
                     if (switch_pending) begin
                         fetch_switch <= 1'b1;
+                        fetch_warm   <= 1'b1;
                         fstep        <= 4'd0;
                         fshift       <= 96'd0;
                         st           <= S_FETCH;
@@ -377,6 +425,7 @@ module yx_a_vq_player #(
                     if (src_hs && ((acc + 32'd1) >= req_total)) begin
                         if (switch_pending) begin
                             fetch_switch <= 1'b1;
+                            fetch_warm   <= 1'b1;
                             fstep        <= 4'd0;
                             fshift       <= 96'd0;
                             st           <= S_FETCH;
