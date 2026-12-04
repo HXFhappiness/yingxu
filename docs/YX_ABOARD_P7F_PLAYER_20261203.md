@@ -126,6 +126,10 @@ GATE-APLAYER checks=24 errs=0 fwd=3405 seg_starts=5 gap_min=100058
 
 其中新增的第 24 条是“菜单 RAM 512 B 拷贝逐字节一致”（`S_COPY` 路径）。
 空目录（`+EMPTY=1`）：`checks=7 errs=0`，`ENTER` 后 20k 拍仍 MENU、零字节。
+坏 magic（`+BADMAGIC=1`）：`checks=6 errs=0`，进 `S_ERR`、`ready=1`、
+`magic_ok=0`、零段字节、只有目录请求，20k 拍不离开 ERR。
+15 项目录（`+N15=1`）：`checks=7 errs=0`，NEXT 到第 15 项后回 0，
+PREV 从 0 回第 15 项。
 
 ---
 
@@ -192,6 +196,8 @@ GATE-MENU checks=5 errs=0
 | `a_vqdir` | ALL PASS（23 checks，含 512 B BRAM 回读） |
 | `a_player` | ALL PASS（24 checks，含菜单 RAM 512 B 拷贝，gap_min=100,058） |
 | `a_player +EMPTY=1` | ALL PASS（7 checks） |
+| `a_player +BADMAGIC=1` | ALL PASS（6 checks，S_ERR 不起播） |
+| `a_player +N15=1` | ALL PASS（7 checks，15→0→14 回绕） |
 | `a_menu` | ALL PASS（GATE-MENU 5 checks） |
 
 ### 7.2 `SRC_DIR=0` 旧行为
@@ -266,6 +272,7 @@ RTL 重新编译后跑 default，再用同一 vvp 跑其余五档（均带金标
 | B bboard_key / bboard_sys / bboard_sys_eth / eth_stress / eth_rx | **5/5 ALL PASS** |
 | `SRC_DIR=0` a_loop 3 圈 | 324 pkt / 469,164 B / cpdeliv=171,015 / hdr_ok=3 / rst=2 / frames=6 / golden=0，**ALL PASS** |
 | L3 三段（A_PLAYER） | hdr_ok=3 / stream_reset=2 / commit=5 / frames=6 / golden=0 / drop=0 / cpdeliv=171,015，**ALL PASS** |
+| L2 坏 magic / 15 项 | 6 / 7 checks，**ALL PASS** |
 
 > 7 入口口径 = **7/7 ALL PASS**（bboard_key / p6_e2e / p7 default / bboard_sys /
 > bboard_sys_eth / eth_stress / eth_rx，2026-12-04 06:21–08:13）。六档 p7 均带

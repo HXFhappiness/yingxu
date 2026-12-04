@@ -45,7 +45,7 @@ module tb_a_player;
     endfunction
 
     integer i, s, off;
-    reg empty_dir;
+    reg empty_dir, bad_magic, n15;
 
     task dir_ent;
         input integer idx;
@@ -73,12 +73,21 @@ module tb_a_player;
     initial begin
         empty_dir = 1'b0;
         if ($test$plusargs("EMPTY")) empty_dir = 1'b1;
+        n15 = 1'b0;
+        if ($test$plusargs("N15")) n15 = 1'b1;
+        bad_magic = 1'b0;
+        if ($test$plusargs("BADMAGIC")) bad_magic = 1'b1;
         for (i = 0; i < 8192; i = i + 1) disk[i] = 8'h00;
         disk[0] = 8'h59; disk[1] = 8'h58; disk[2] = 8'h56; disk[3] = 8'h51;
         disk[4] = 8'd1;
-        disk[5] = empty_dir ? 8'd0 : 8'd3;
+        disk[5] = empty_dir ? 8'd0 : (n15 ? 8'd15 : 8'd3);
         disk[6] = 8'd32;
-        if (!empty_dir) begin
+        if (bad_magic) disk[0] = 8'h58;
+        if (n15) begin
+            for (s = 0; s < 15; s = s + 1)
+                dir_ent(s, "SEGX", BASE, 16'd0, 32'd0);
+        end
+        else if (!empty_dir) begin
             dir_ent(0, "SEG0", BASE + 1, 16'd2, 32'd700);
             dir_ent(1, "SEG1", BASE + 3, 16'd3, 32'd1500);
             dir_ent(2, "SEG2", BASE + 6, 16'd6, 32'd2600);
@@ -234,10 +243,29 @@ module tb_a_player;
         repeat (5) @(posedge clk);
         rst = 1'b0;
 
+        if (bad_magic) begin
+            wait_cnt = 0;
+            while ((state != S_ERR) && (wait_cnt < 200000)) begin
+                @(posedge clk); wait_cnt = wait_cnt + 1;
+            end
+            repeat (20000) @(posedge clk);   // must stay in ERR, no playback
+            chk(state === S_ERR, "bad magic: player enters S_ERR");
+            chk(drdy === 1'b1 && dmagic === 1'b0, "bad magic: ready, magic_ok=0");
+            chk(nent === 4'd0, "bad magic: n_entries=0");
+            chk(err === 2'd1, "bad magic: err_code=1");
+            chk(fwd_n === 0, "bad magic: no segment bytes forwarded");
+            chk(seg_starts === 1, "bad magic: only the directory request");
+            $display("");
+            $display("GATE-APLAYER checks=%0d errs=%0d(want 0:%s) badmagic=1",
+                     checks, errs, (errs == 0) ? "OK" : "BAD");
+            $display("=== TB-SUMMARY: %s ===", (errs == 0) ? "ALL PASS" : "FAIL");
+            $finish;
+        end
+
         wait_menu;
         chk(state === S_MENU, "reaches MENU after directory load");
         chk(drdy === 1'b1 && dmagic === 1'b1, "directory magic ok");
-        chk(nent === (empty_dir ? 4'd0 : 4'd3), "n_entries");
+        chk(nent === (empty_dir ? 4'd0 : (n15 ? 4'd15 : 4'd3)), "n_entries");
 
         // Menu RAM copy is done before S_MENU; compare all 512 bytes.
         repeat (3) @(posedge clk);
@@ -250,6 +278,21 @@ module tb_a_player;
                              mi, mram[mi], disk[mi]);
             end
         chk(menu_bad === 0, "menu copy 512 B byte-exact");
+
+        if (n15) begin
+            // 15 entries: walk to the 15th, wrap to the 1st, and back.
+            repeat (14) pulse_next;
+            chk(sel === 4'd14, "NEXT reaches entry 15");
+            pulse_next;
+            chk(sel === 4'd0, "NEXT 15th -> 0 (wrap)");
+            pulse_prev;
+            chk(sel === 4'd14, "PREV 0 -> 15th (wrap)");
+            $display("");
+            $display("GATE-APLAYER checks=%0d errs=%0d(want 0:%s) n15=1",
+                     checks, errs, (errs == 0) ? "OK" : "BAD");
+            $display("=== TB-SUMMARY: %s ===", (errs == 0) ? "ALL PASS" : "FAIL");
+            $finish;
+        end
 
         if (empty_dir) begin
             f0 = fwd_n;
