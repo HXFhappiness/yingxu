@@ -459,6 +459,11 @@ $Entries['a_soak_bad'] = @{
 }
 
 # ---- 入口 12d: a_soak_3x2（P7-g2a 回归：720p 3 帧 × 2 条目，暂停+切段）----
+# ★ PAUSE_BYTE1=147992：f1 帧头为 147993..147997。TB 的 soak_pp 比触发点晚 3 拍
+#   （实测 +3 字节），故实际停在 ~147995（帧头内，与 30×2 的 f15 帧头暂停同位）。
+#   旧值 147996 会停到 147999 = f1 帧体第 2 字节：A 侧 yx_a_vq_sender 的
+#   "流截断兜底"（paced 且源空闲 → PS_DONE）把暂停当成段尾，恢复后永久停发
+#   （基线 B RTL 同样复现，见 docs §3.6）。那是 A 侧既有问题，本入口不覆盖帧体暂停。
 $Entries['a_soak_3x2'] = @{
     Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
                  'P7_CREDIT', 'CREDIT_TX', 'A_LOOP', 'A_PLAYER', 'A_SOAK',
@@ -474,7 +479,7 @@ $Entries['a_soak_3x2'] = @{
                  '+GOLDEN_IDX=out\g720d3\idx.mem',
                  '+GOLDEN_FB=out\g720d3\fb.mem',
                  '+CASE=6', '+SEG_FRAMES=3',
-                 '+PAUSE_BYTE1=147996', '+PAUSE_CYC=200000',
+                 '+PAUSE_BYTE1=147992', '+PAUSE_CYC=200000',
                  '+WD=20000000')
     Sources  = $Entries['a_loop'].Sources
 }

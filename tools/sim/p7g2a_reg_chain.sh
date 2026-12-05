@@ -4,16 +4,23 @@
 #        six B vp entries -> two negative controls (must FAIL).
 # Aborts on the first non-PASS so a failure is not buried under hours of runs.
 # Logs are unique per chain run (no overwrite): out/sim/p7g2a_chain_<tag>/
+# Resume support: P7G2A_SKIP="entry1 entry2" skips entries whose PASS was already
+# recorded in the same RTL state (P7G2A_SKIP_SRC=<chain dir>); the skip is logged.
 cd /c/Users/HXF/Desktop/YX || exit 1
 TAG=$(date +%Y%m%d_%H%M%S)
 OD=out/sim/p7g2a_chain_$TAG
 mkdir -p $OD
 L=$OD/chain.log
+SKIPS=" $P7G2A_SKIP "
 echo "=== P7G2A CHAIN START $(date) tag=$TAG ===" > $L
+[ -n "$SKIPS" ] && echo "=== SKIP-LIST [$SKIPS] source=$P7G2A_SKIP_SRC (same RTL state)" >> $L
 echo "RTL: $(grep -c 'get && ix_rdy' src/user_source/hdl_source/media/vp/yx_vp_ixdec.v) ixdec-gate, $(grep -c 'pend_fd' src/user_source/hdl_source/media/vp/yx_vp_ixbuf.v) pend_fd refs" >> $L
 
 entry() {
   e=$1
+  case "$SKIPS" in *" $e "*)
+    echo "=== SKIP $e $(date) (PASS recorded in $P7G2A_SKIP_SRC, same RTL)" >> $L; return 0;;
+  esac
   echo "=== START $e $(date)" >> $L
   powershell -NoProfile -ExecutionPolicy Bypass -File tools/sim/run_sim.ps1 -Entry $e >> $L 2>&1
   rc=$?
