@@ -80,7 +80,14 @@ module yx_vp_ixdec #(
     // 发射态（S_KEY/S_DIDX）skid 满时不准 ready：否则生产者推进而 FSM 不消费，字节蒸发
     wire emit_state = (state == S_KEY) | (state == S_DIDX);
     wire q_room;                           // skid 余量（赋值见下方 skid FIFO 处）
-    assign stream_ready = want_byte & (!emit_state | q_room);
+    // ★ P7-g2a：帧头背压。S_HDR0（新帧首字节）必须等 ixbuf 能接帧（ix_rdy=1）
+    //   才放行。否则 ch=0 DELTA 无补丁、skid 不背压，解码器可在上一帧 COPY
+    //   尾部连续宣布 f7/f8，ixbuf 的单槽 pend_v 被 f8 覆盖 → f7 整帧丢失。
+    //   只门控帧头，不改合并流/补丁路径。
+    //   ★ stream_ready 与 FSM 的 get 必须同条件：get 不含 stream_ready，若只门控
+    //   stream_ready，FSM 仍会吞字节而上游不前移 → 后续码流整体错位 1 字节。
+    assign stream_ready = want_byte & (!emit_state | q_room) &
+                          ((state != S_HDR0) | ix_rdy);
     wire get = want_byte & stream_valid;
 
     // ---- skid FIFO（16 深，2 的幂；项 = {blk[16:0], idx[9:0]}；输出寄存器结构）----
@@ -190,7 +197,7 @@ module yx_vp_ixdec #(
                 em_blk        <= 17'd0;
                 em_idx        <= 10'd0;
             end else case (state)
-            S_HDR0: if (get) begin
+            S_HDR0: if (get && ix_rdy) begin     // ★ 帧头背压：与 stream_ready 同条件
                 kind_r   <= stream_data[0];
                 frame_no <= frame_no + 16'd1;    // 帧号 = 已启动帧数（1 基）
                 frame_started <= 1'b1;

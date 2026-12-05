@@ -95,16 +95,16 @@ SHA `d5135cd3fa16b5bc…`。它包含 30 帧流的 f0–f9（含 f7 ch=0），�
 
 | 判据 | 结果 |
 |---|---|
-| `TB-SUMMARY: ALL PASS` | **未达到**：30×2 无 summary（进程终止）；10 帧复现未到 GATE（收尾中止） |
-| `golden=0` / `igold=0` | 30×2 在 f7 出现错位；TB 分帧数组越界已修复，干净复现未到 f7，**未定性** |
-| `scan=0` / `axerr=0` / `xz=0` | 未到 GATE；已跑部分 `FRAME #` 的 `errs=0`，不算通过 |
-| `drop=0` | 30×2 至 t=15M 为 0；未完成全段 |
-| `hdrerr=0` / `cperr=0` | 未到 GATE；日志中未见 |
-| commit 单调无回退 | 30×2 的 0→9 单调；未完成 |
-| A bytes = Σ 段 `byte_len` | 未到 GATE；`sent` 与流偏移一致 |
-| B decoded frames = expected | 未到 GATE；30×2 日志呈 f7 起超前，未定性 |
-| 暂停期间无新视频字节 | 30×2 `SOAK-CHK pause-feed-stable bytes=357980` **通过** |
-| 切段前旧请求排空 | 未跑到切段 |
+| `TB-SUMMARY: ALL PASS` | 30×2：**未达到**（f7 FAIL，进程终止，无 summary）；未修复 10 帧：`FAIL (stop-on-err f=7)`；**修复后 `a_soak_10`：ALL PASS**（`a_soak_10_20261205_185246`） |
+| `golden=0` / `igold=0` | 30×2 与未修复 10 帧均在 f7 出错（**RTL**，§3.2/§3.3）；修复后 10 帧 `golden=0 igold=0`，f7/f8/f9 窗口均正确 |
+| `scan=0` / `axerr=0` / `xz=0` | 修复后 10 帧 `scan=0 axerr=0 xz=0`；30×2 未到 GATE |
+| `drop=0` | 修复后 10 帧 `GATE-ETH drop=0`；30×2 至 t=15M 为 0、未完成 |
+| `hdrerr=0` / `cperr=0` | 修复后 10 帧 `hdrerr=0 cperr=0`，全程无 `IXBUF-CPERR` |
+| commit 单调无回退 | 修复后 10 帧 commit 0→9 单调（`nonmono=0`）；30×2 的 0→9 单调、未完成 |
+| A bytes = Σ 段 `byte_len` | 修复后 10 帧 `bytes=213812(want 213812=1*len: OK)`；30×2 未到 GATE |
+| B decoded frames = expected | 修复后 10 帧 `dec_frames=10 frames_done=10 bands=1800`（未修复时 f7 被 f8 覆盖跳过） |
+| 暂停期间无新视频字节 | 30×2 `SOAK-CHK pause-feed-stable bytes=357980` **通过**（未修复 RTL）；修复后由 `a_soak_3x2` 复验（§3.6） |
+| 切段前旧请求排空 | 未修复 3×2 调试样本通过；修复后由 `a_soak_3x2` 复验（§3.6） |
 | 默认段间静默 100 ms | 代码默认 `GAP_CYC=5,000,000`（100 ms@50M）未改；`A_PLAYER` 的 TB 实例覆写为 2,000,000（40 ms，测试参数，> B 实测 33 ms 排空 + 0.5 ms 看门狗），默认构建不变 |
 
 ### 3.1 720p 3×2 调试样本（先跑最小可判别）
@@ -125,7 +125,7 @@ GATE-ETH ok=227(want 227) drop=0 bytes=325694(want 325694)
 日志：`out/sim/soak_720_dbg_same_v3.log`。该样本验证了事件注入、暂停 feed 稳定、
 两段切换、金标/索引/计数门禁。
 
-### 3.2 720p 30×2 长稳：出现 f7 金标错位，**尚未定性**（TB 越界已修复，复现未到 f7）
+### 3.2 720p 30×2 长稳：f7 错位，**定性为 RTL 帧边界问题（已修复；10 帧干净复现已 ALL PASS，30×2 未用修复后 RTL 重跑）**
 
 `CASE=6`，同一条 `soak_720_0` 两个目录条目，30 帧/段，暂停一次（`PAUSE_BYTE1=357977`，
 即第 15 帧帧头）。日志 `out/sim/a_soak_20261204_135159_sim.log` /
@@ -153,75 +153,215 @@ GOLDEN-ERR b=142 w=16 sdram=00c700a6 exp=00c700c7
   `sdram=00c70086 exp=00c700a6`（第 9 帧的像素对第 8 帧金标），
   即日志呈现“渲染从 f7 起稳定超前流一帧”。
 
-**但这条错位不能直接归因于 B。** 本 TB 的分帧错误数组
-`igerr_cnt_f / igerr_first_i / gerr_cnt_f / gerr_first_b` 原为 `[0:5]`；
-`igold_cmp` 每次都用 `gfi_l` 写 `igerr_cnt_f[gfi_l]`，30×2 的 gfi=6/7 已越界
-（10/30 帧流必然触发）。已改为 `[0:GMAX-1]`、初始化循环改到 GMAX；同时给 10 帧
-复现加 `SOAK_GMAX_16` 降 vvp 内存（30×2 的 `SOAK_GMAX_64` 约 2.8 GB，10 帧的
-GMAX16 约 1.8 GB）。该越界是否污染了 f7 的比对、或导致 30×2 在 t=15M 终止，
-尚不能排除。
+本 TB 的分帧错误数组原为 `[0:5]`，`igold_cmp` 用 `gfi_l` 写 `igerr_cnt_f[gfi_l]`，
+30×2 的 gfi=6/7 已越界；已改为 `[0:GMAX-1]`、初始化循环改到 GMAX，并加
+`SOAK_GMAX_16` 降 vvp 内存。**该越界是独立的 TB bug，已修；它不是 f7 内容错位的
+解释**——数组修好后，干净 10 帧复现仍然在 f7 出错（见 §3.3）。
 
-干净复现（`a_soak_10`：10 帧、单段、`CASE=0`、`SOAK_GMAX_16`、无暂停/切段）已
-重跑，日志 `out/sim/a_soak_10_20261204_160023_sim.log`；到 t=3.5M（f2 已提交、
-f3/f4 挂起）被本轮收尾中止，**未到 f7**。因此 f7 错位尚未在干净 TB 上复现，
-**既不能写成 PASS，也不能写成已确认的 B bug**。
+### 3.3 最小复现（10 帧，单段，无暂停/切段）：未修复 FAIL → 修复后 ALL PASS
 
-**嫌疑机制（非结论，B RTL 本轮未改）**：`yx_vp_ixbuf` 只缓存 `frame_started`
-（`pend_v/pend_kind`），`frame_done` 不缓存。ch=0 的 DELTA 帧解码极快，
-其 `frame_done` 若落在上一帧 `PH_COPY` 的剩余拷贝期间，该脉冲可能被上一帧的
-`cp_fd` 吃掉；等挂起帧真正开始 COPY 时已无 `frame_done`，合并引擎可能把
-**下一帧的补丁**并进当前挂起帧。该机制可解释“3 帧调试样本（不含 ch=0）PASS、
-f7 起错位”，但需要干净复现的 `IXTR-STRT/DONE/SWAP` 轨迹确认。
+`a_soak_10`：`out/soak_720_10.yxv2`（帧 0–9，与 30 帧流同源，含 f7 ch=0），
+单目录条目、`CASE=0`、`FPP=10`、`SOAK_GMAX_16`，`+STOP_ON_ERR=1`，并加
+`IXTR-STRT/IXTR-DONE/IXTR-SWAP/IXTR-REGION` 逐帧观测。
 
-运行在 t=15,000,000（clk100 拍）处被外部终止（包装超时/进程退出，`EXIT=1`，
-无 `TB-SUMMARY`/`VERDICT`；不是 TB 正常收尾），不是测试自身判据的结论；
-但金标错位发生在 t≈11.25M，早于终止，且与暂停/切段无关
-（暂停在 `bytes=357980`，即第 15 帧帧头；首次错位在帧 7）。
+**未修复 RTL 的干净复现**（`out/sim/a_soak_10_20261205_160120_sim.log`，到 f7 首错后
+保留到 9 帧再停）：
 
-### 3.3 最小复现（10 帧，单段，无暂停/切段）：**未完成**
+```
+IXTR-STRT t=807130900000 fno=8 kind=1 commit=5 rno=5 ph=1 pend=0
+IXTR-DONE t=819371900000 fno=8 commit=5 rno=5 ph=1 pend=1 cpi=0 cfd=1
+IXTR-STRT t=819372000000 fno=9 kind=1 commit=5 rno=5 ph=1 pend=1
+IXTR-SWAP t=975875900000 commit=6 rno=5 act=0 dst=57600
+IXTR-DONE t=1100868000000 fno=9 commit=6 rno=6 ph=1 pend=0 cpi=7807 cfd=0
+SOAK-STOP-REQ t=1144635400000 kind=IX f=7 w=1 i=1745 sdram=00000287 exp=018b
+...
+=== TB-SUMMARY: FAIL (stop-on-err f=7) ===
+```
 
-为排除暂停/切段因素，新增 `a_soak_10`：`out/soak_720_10.yxv2`（帧 0–9，
-与 30 帧流同源，含 f7 ch=0），单目录条目、`CASE=0`、`FPP=10`、`SOAK_GMAX_16`，
-并加 `IXTR-STRT/IXTR-DONE/IXTR-SWAP/IXTR-REGION` 逐帧观测。
+- f7（fno=8）在 f6 的 `PH_COPY` 期间宣布（`ph=1`）；它的 `frame_done` 到达时
+  `ph=1 / pend=1 / cpi=0 / cfd=1`：**f7 的 done 被 f6 的 `cp_fd` 吃掉**。
+- 紧接着 f8（fno=9）也在同一 COPY 期间宣布（`pend=1`），单槽 `pend_v` 被 f8
+  覆盖；f6 SWAP 直接启动 f8（commit=6），**f7 整帧被跳过**。TB 的 gfi=7 窗口
+  因此是 f8 的写入，`sdram=f8 / exp=f7`。
+- 这是 **RTL 问题**：`yx_vp_ixbuf` 的单槽 `pend_v/pend_kind` + `frame_done`
+  不缓存；`yx_vp_ixdec` 的 `S_HDR0` 不看 `ix_rdy`，ch=0 帧无补丁、skid 不背压，
+  解码器可在上一帧 COPY 尾部连续宣布两帧。
 
-已重跑两次：
-- `a_soak_10_20261204_152723_sim.log`（GMAX64，未修数组越界）：到 t≈4.5M 进程
-  消失，未到 f7；该次运行本身不计结果。
-- `a_soak_10_20261204_160023_sim.log`（GMAX16，数组已改 `[0:GMAX-1]`）：到
-  t=3.5M（f2 提交、f3/f4 挂起、无金标错）被本轮收尾中止，**未到 f7**。
+**修复（B RTL，最小，不动合并流/补丁算法）**：
 
-因此“暂停/切段无关、属于 B 帧边界”的结论**尚未成立**；需要把 10 帧运行跑到
-f7/f8 再定性。
+> 范围说明：原怀疑的“挂起帧的 `frame_done` 未缓存”属实，但它**单独修不了 f7**——
+> f7 的直接丢失机制是单槽 `pend_v` 被第三帧 f8 覆盖（挂起项本身没了，缓存 done
+> 也无处可挂）。所以修复 = done 缓存（ixbuf）+ 帧头背压（ixdec，1 个条件）。
+> 后者略超出“仅 ixbuf frame_done 路径”的原定范围，故在此明示。
 
-### 3.4 负对照（本轮新入口）
+1. `yx_vp_ixbuf.v`：新增 `pend_fd`；`frame_done` 统一做归属判定——当前 COPY 尚未
+   见 done（`cp_fd=0`）则归当前帧，否则归挂起帧记入 `pend_fd`；挂起帧 COPY 启动
+   时 `cp_fd <= pend_fd | frame_done`（含 SWAP 当拍到达的 done）；`PH_READY` 的
+   `frame_done` 仅在无挂起帧时启动 DRAIN。
+2. `yx_vp_ixdec.v`：`S_HDR0`（新帧首字节）加 `ix_rdy` 门控——`stream_ready` 与
+   FSM 的 `get` **必须同条件**（`get = want_byte & stream_valid` 本就不含
+   `stream_ready`）。ixbuf 不能接帧时解码器不宣布下一帧，从源头消除 `pend_v`
+   覆盖。带此门控后，正常流程里新帧只在 `PH_READY` 被宣布、不再进入挂起路径；
+   `pend_fd` 作为挂起路径的正确性兜底由单测覆盖。
+3. 合并流/补丁算法未改。
+
+**一次失败的中间版本（已回退，留作记录）**：`a_soak_10_20261205_171739` 只把
+`ix_rdy` 加进 `stream_ready`，FSM 仍按 `get` 吞帧头 → 上游不前移、码流自 f2 帧头起
+整体错位 1 字节，f2 即 FAIL（`IGOLDEN-ERR f=2 i=3240 sdram=0000001e exp=0035`，
+f3 `IXTR-STRT ... fno=4 kind=0`；`MACPKT room` 从 f2 起差 1、A 侧 `sent` 少
+1 字节）。与未修复日志逐行对比，分叉点正是该门控那一拍，`pend_fd` 无关。
+联合单测 `tb_ixdec_ixbuf` 对该版本同样 FAIL（见 §3.4），此类实现错误已被覆盖。
+
+单测：`tb_ixbuf_ch0`、`tb_ixdec_ixbuf` 基线 RED → 修复后 GREEN（§3.4）。
+
+**修复后的同一位置**（`out/sim/a_soak_10_20261205_185246_sim.log`）：
+
+```
+IXTR-STRT  t=807130500000 fno=7 kind=1 commit=5 rno=5 ph=0 pend=0
+IXTR-DONE  t=819371800000 fno=7 commit=5 rno=5 ph=1 pend=0 cpi=0 cfd=0
+IXTR-SWAP  t=975875900000 commit=6 rno=5 act=0 dst=57600
+IXTR-STRT  t=975876000000 fno=8 kind=1 commit=6 rno=6 ph=0 pend=0
+IXTR-REGION t=975889900000 w=0 gfi=6 gfil=6 commit=6 rno=6
+IXTR-DONE  t=988117000000 fno=8 commit=6 rno=6 ph=1 pend=0 cpi=0 cfd=0
+```
+
+- 每帧都在上一帧 SWAP 后一拍、ixbuf 处于 `PH_READY`（`ph=0`）时才被宣布；f7
+  （fno=8）的 done 落在 f7 自己的 COPY（`pend=0`），不再被 f6 的 `cp_fd` 吃掉，
+  f8 也没有机会在同一 COPY 期间覆盖它。
+- f0–f6 的 SWAP/REGION 时刻与未修复运行**逐拍相同**：门控没有改变本 TB 流水线
+  的帧节奏（瓶颈是 band 渲染抢占 RD2 读口让 COPY 饥饿，而不是解码器的提前量）。
+
+**修复后 `a_soak_10` 结果**（`out/sim/a_soak_10_20261205_185246_sim.log`，20:18:31）：
+
+```
+A-LOOP done t=1619965600000 frames=10 hdr_ok=1 stream_reset=0 commit=9 a_pkt=148 a_byte=213812
+GATE dec_frames=10(want 10: OK) frames_done=10(want 10: OK) bands=1800(want 1800: OK) golden=0(want 0: OK) scan=0(want 0: OK) xz=0(want 0: OK) mem=115200/921600(want >0: OK) igold=0(want 0: OK) cperr=0(want 0: OK) cpdeliv=517913(want 517913: OK) cploads=9 hdrerr=0(want 0: OK) axerr=0(want 0: OK) axlines=6214(want >=720: OK) mutex=0(want 0: OK) dstall=6950(want 0: OK)
+GATE-ETH ok=148(want 148=A.pkt: OK) drop=0(want 0: OK) bytes=213812(want 213812=1*len: OK) a_bytes=213812
+=== TB-SUMMARY: ALL PASS ===
+```
+
+- 全程 `IGOLDEN-ERR / GOLDEN-ERR / SOAK-STOP / IXBUF-CPERR` 计数为 0；10 个索引窗
+  gfi=0..9 逐一在 commit=0..9 之后校验通过，f7（gfi=7）在 commit=7。
+- f8（fno=9）、f9（fno=10）相对未修复运行整体后移一个帧间隔（f8 的 DONE 由
+  1100868000000 → 1269613500000，`cpi=7807` 相同）：未修复时少的那一帧回来了。
+- **P7-g2a 的 PASS 条件全部满足**：a_soak_10 到 f9 ALL PASS、golden=0、igold=0、
+  drop=0；f7/f8 的 IXTR 与金标帧号一致（§3.3 上方轨迹）；`tb_ixbuf_ch0` 有
+  RED→GREEN 记录（§3.4）。
+
+其余回归（§3.6）继续串行执行；30×2 待回归链通过后再决定是否重跑。
+
+### 3.4 P7-g2a 定性进展（2026-12-05）
+
+**金标侧已排除**：`tools/sim/check_soak_golden.py` 用独立 Python 解码
+`soak_720_10.yxv2`（帧头 → bitmap → changed 索引），逐帧重建索引窗并与
+`out/g7210one/idx.mem` 对比：f0–f9 全部 `mismatch=0`；f7 是 `DELTA ch=0`、
+帧长 7,205 B；f7 与 f8 在 17 个索引上不同。日志里 8 条 `IGOLDEN` 的
+`exp=0x18b/0x0002` 确实是 f7，`sdram=0x287/0x002e` 确实是 f8（i=1745/2064/
+2066/2386/4297/4616/4618/4938 逐一对上）。**金标生成与 TB 帧号没有错位。**
+日志：`out/sim/p7g2a_golden_check.log`。
+
+**单元级 RED→GREEN**（以基线 `e629f6e` 的 RTL 为 RED，`git show` 取出后同 TB 编译）：
+
+| 单测 | DUT | 基线 e629f6e | 修复后 |
+|---|---|---|---|
+| `tb/tb_ixbuf_ch0.v`（NB=128） | 仅 `yx_vp_ixbuf` | FAIL errors=3 | PASS |
+| `tb/tb_ixdec_ixbuf.v`（NB=512，CP_LAT=20） | `yx_vp_ixdec`+`yx_vp_ixbuf` | FAIL（frame skipped） | PASS |
+
+`tb_ixbuf_ch0` 直接驱动 `frame_started/frame_done`，覆盖 done 归属的两条路径：
+- 场景 A：f0 DELTA COPY 尾部仍未排空；f1（ch=0）在 f0 COPY 期间宣布，f1 的
+  `frame_done` 先于 f1 自己的 COPY 到达；随后 f2 的补丁不得进入 f1 的合并流。
+- 场景 C：挂起帧的 `frame_done` 恰在 `PH_SWAP` 当拍到达，必须被该帧 COPY 继承。
+
+基线：
+
+```
+IXBUF-CH0-ERR i=5 got=0222 want=0000
+IXBUF-CH0-ERR i=10 got=0333 want=0000
+IXBUF-CH0-ERR scenarioC: frame2 never committed (phase=1 cp_i=0 cp_fd=0)
+=== TB-IXBUF-CH0: FAIL errors=3 ===
+```
+
+只加 `pend_fd`、SWAP 当拍不加 `| frame_done` 时场景 C 仍挂起
+（`frame4 never committed`，FAIL errors=1）；当前修复 `=== TB-IXBUF-CH0: PASS ===`。
+
+`tb_ixdec_ixbuf` 是 f7 的真实场景——解码器必须在环内，ixbuf 单测复现不了
+“一次 COPY 尾部连宣布两帧”：f0 DELTA（1 个补丁）的 COPY 仍在跑，解码器接连
+解完 f1、f2（均为 ch=0，skid 永不背压）并宣布，单槽 `pend_v` 被覆盖：
+
+```
+TRC-STRT t=11015000 fno=2 kind=1 commit=65535 ixph=1 pend=0 cfd=1 cpi=4
+TRC-DONE  t=21945000 fno=2 commit=65535 ixph=1 pend=1 cfd=1 cpi=51
+TRC-STRT t=21955000 fno=3 kind=1 commit=65535 ixph=1 pend=1 cfd=1 cpi=51
+TRC-STRT t=32895000 fno=4 kind=1 commit=65535 ixph=1 pend=1 cfd=1 cpi=99
+IXDEC-IXBUF-ERR frame=1 base=512 i=5 got=0222 want=0000
+IXDEC-IXBUF-ERR frame=1 base=512 i=10 got=0333 want=0000
+IXDEC-IXBUF-ERR timeout: want commit=2 but commits=1 dec_frames=4
+=== TB-IXDEC-IXBUF: FAIL (frame skipped) ===
+```
+
+即 4 帧只提交 2 次、f1 窗口串入 f3 的补丁。修复后每帧都在上一帧 SWAP 之后、
+ixbuf 处于 `PH_READY`（`ixph=0`）时才被宣布，4 次提交逐窗校验通过：
+`=== TB-IXDEC-IXBUF: PASS ===`。对“只门控 `stream_ready`”的中间版本，该单测
+同样 FAIL（`fno=3 kind=0`、`dec_frames=3`，即字节错位）。
+
+记录日志（均为唯一命名，早期几版测试台自身有 bug 的中间日志不作为记录）：
+`out/sim/tb_ixbuf_ch0_{red,pendfd_only,green}_20261205_1940.log`、
+`out/sim/tb_ixdec_ixbuf_{red,badgate,green}_20261205_1905.log`。
+
+**全链路**：未修复 `a_soak_10` 在 f7 首错并按 STOP_ON_ERR 停（§3.3）；修复后
+`a_soak_10` ALL PASS（§3.3），回归链 `tools/sim/p7g2a_reg_chain.sh`（sdctrl_sanity →
+a_soak_10 → a_soak_3x2 → p7 六档 → B 六入口 → 负对照两项）串行执行中，逐项结果见 §3.6。
+
+### 3.5 负对照（本轮新入口）
 
 - **段间静默不足**：`a_loop_gapneg`（`a_loop` 2 圈 `+GAP_CYC=20000`，0.4 ms <
   B 0.5 ms 看门狗）必须 `hdr_ok=1/rst=0` 并 FAIL。
 - **坏码流字节**：把 `soak_720_dbg0` 偏移 50,001 的 1 bit 翻转，用原 3 帧金标跑
   `a_soak_bad`（`CASE=0`），必须 `golden>0/igold>0` 并 FAIL。
-- 两条负对照结果待补（见 §5）。
+- 两条负对照已排在修复后回归链末尾（§3.6），要求以 FAIL 收尾（链脚本
+  `entry_must_fail`：verdict 不是 FAIL 即 `NEG-BAD` 中止）；结果待补。
+
+### 3.6 修复后回归（`tools/sim/p7g2a_reg_chain.sh`：串行、首个非 PASS 即中止）
+
+链日志 `out/sim/p7g2a_chain_20261205_185238/chain.log`（每次运行写独立目录，不覆盖）。
+上一轮 `out/sim/p7g2a_reg_chain_171739_prefix.log` 是只门控 `stream_ready` 的坏版本，
+a_soak_10 在 f2 FAIL 后链即中止，留作 §3.3 的记录。
+
+| # | 入口 | 覆盖 | 结果 | 日志（`out/sim/`） |
+|---|---|---|---|---|
+| 1 | `sdctrl_sanity` | B 板 SDRAM 控制器回环（不含 vp RTL） | ALL PASS | `sdctrl_sanity_20261205_185238` |
+| 2 | `a_soak_10` | 720p 10 帧单段，含 f7 ch=0 | **ALL PASS** | `a_soak_10_20261205_185246` |
+| 3 | `a_soak_3x2` | 720p 3 帧×2 条目，暂停+切段 | 进行中 | |
+| 4–9 | `p7_credit` 六档：default / cap0rel / cap4096 / cap8192 / loss7 / silent20 | credit 回传闭环 | 待跑 | `p7g2a_chain_20261205_185238/p7_<档>.log` |
+| 10–15 | `p6_e2e` `bboard_key` `bboard_sys` `bboard_sys_eth` `eth_stress` `eth_rx` | B 板入口（真实 5 帧流） | 待跑 | |
+| 16–17 | 负对照 `a_soak_bad` `a_loop_gapneg` | 坏字节 / 段间静默不足，必须 FAIL | 待跑 | |
 
 ---
 
 ## 4. 运行纪律
 
-- 长仿真串行、后台；同一时刻最多一个；60 s 监视脚本（`out/sim/a_soak_10_monitor2.log`）
-  加会话内人工检查；所有等待都有 WD 上界，无无上限等待。
-- 所有日志唯一命名（`out/sim/soak_*`），不覆盖旧日志；不修改 PASS 判据。
-- 未 bitgen、未烧录；B 板 RTL/约束未进入提交。
+- 长仿真串行、后台；同一时刻最多一个；60 s 监视脚本（`out/sim/a_soak_10_monitor2.log`，
+  回归链另有 `out/sim/p7g2a_chain_monitor_20261205_185238.log` 每 60 s 追加一行）加
+  会话内逐分钟检查；所有等待都有 WD 上界，无无上限等待。回归链首个非 PASS 即中止，
+  不让错误被后续长跑埋掉。
+- 所有日志唯一命名（`out/sim/soak_*`），回归链每次运行写独立目录
+  `out/sim/p7g2a_chain_<时间戳>/`，不覆盖旧日志；不修改 PASS 判据。
+- 未 bitgen、未烧录。**B 板 RTL 本轮有改动**：仅 `yx_vp_ixbuf.v` / `yx_vp_ixdec.v`
+  的帧边界路径（§3.3），合并流/补丁算法、约束、IO、ADC 均未动；新增的
+  `ix_rdy → ixdec` 使能组合路径需在下一次 TD 综合时复核时序。
 
 ---
 
 ## 5. 待补与边界
 
-- 720p 30×2 长稳：**出现 f7 金标错位，尚未定性**（见 §3.2）。TB 的分帧数组
-  `[0:5]` 越界已改为 `[0:GMAX-1]`；干净 10 帧复现到 t=3.5M 收尾中止，未到 f7。
-  在复现/定性前，本文件不把它写成 PASS，也不把它写成已确认的 B bug。
-- 负对照：GAP 不足与坏字节两条已建入口但**未跑**；若负对照 PASS（即未按预期失败），
-  本轮判据无效，按用户要求不计入。
-- 三段 2→3→1、三圈循环、低 credit/暂停/GAP credit 丢失、DEGRADED 切段：
-  这些用例的 10/30 帧流都含 ch=0，可能触发同一 f7 疑点；本轮未跑，不写 PASS。
-  已执行的只有 3 帧调试样本（无 ch=0，ALL PASS）与最小复现的启动段。
+- 720p 30×2 长稳：**未修复 RTL 在 f7 金标错位，已定性为 RTL 帧边界问题并修复**
+  （§3.2/§3.3）。修复后干净 10 帧 `a_soak_10` ALL PASS（§3.3）；**30×2 尚未用
+  修复后 RTL 重跑**，待回归链（§3.6）通过后再决定——在那之前 30×2 不算通过。
+- 负对照：GAP 不足与坏字节两条已排进回归链末尾（§3.5/§3.6）；若负对照 PASS
+  （即未按预期失败），本轮判据无效，按用户要求不计入。
+- 三段 2→3→1、三圈循环、DEGRADED 切段等 soak 用例（CASE=1–5/7）：它们的
+  10/30 帧流都含 ch=0，走的是同一条已修复的帧边界路径，但本轮未跑，不写 PASS。
+  暂停/切段由 `a_soak_3x2`、credit 低限/丢包/静默由 `p7_credit` 六档复验（§3.6）。
 - 暂停位置：30×2 的暂停是 `PAUSE_BYTE1=357977`（f15 帧头，DELTA），3×2 调试样本
   停在 f1（DELTA）；**KEY 帧中点暂停未执行**（需要 f10 内偏移，如 250,000），
   留待复现/修复后补跑。空目录/15 项/回绕/非 512 尾由既有 `a_player` 覆盖，
@@ -232,6 +372,13 @@ f7/f8 再定性。
 - 段间静默：代码默认 `GAP_CYC=5,000,000`（100 ms@50M）未改；`A_PLAYER` 的 TB 实例
   为 720p 排空覆写为 2,000,000（40 ms，测试参数），**100 ms 默认值未在仿真中实测**。
   40 ms 仍大于 B 实测 33 ms 排空 + 0.5 ms 看门狗。
-- B 侧修复方向（**未实施、未确认**，供复现后使用）：`yx_vp_ixbuf` 需要把
-  `frame_done` 与挂起帧一起缓存（`pend_fd`），或在挂起帧未启动期间禁止下一帧
-  `frame_started` 覆盖 `pend_v`；修复后需重跑 B 五入口、a_loop/a_player_l3 与 30×2。
+- 修复的范围与代价：帧头背压让下一帧的“帧头+bitmap”（约 7.2 KB）不再与上一帧
+  COPY 尾部重叠，解码器在这段时间空闲。本 TB 流水线里帧节奏逐拍不变（§3.3）；
+  板上代价估计为每帧 7.2 KB 的链路时间（100 Mbps 约 0.6 ms、6 MB/s 约 1.2 ms），
+  相对 33 ms 帧预算很小，但**未在板上实测**。`yx_b_hdr_parse` 的 50 ms 看门狗按
+  “字节到达”计时而不是按 skid 消费计时，不受该反压影响。
+- B 侧修复已实施（仅 `frame_done`/帧头路径，未动合并流）：`yx_vp_ixbuf.v`
+  `pend_fd` 缓存 + `yx_vp_ixdec.v` `S_HDR0` 的 `ix_rdy` 门控（`stream_ready` 与
+  FSM `get` 同条件）。按 P7-g2a 要求回归：a_soak_10（已 PASS）、720p 3×2、
+  p7_credit 六档、B 六入口、负对照两项（`p7g2a_reg_chain.sh`，§3.6）。
+  30×2 在上述回归通过前不重跑。

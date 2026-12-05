@@ -49,7 +49,7 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3', 'a_soak', 'a_soak_720', 'a_soak_10', 'a_soak_bad', 'a_loop_gapneg')]
+    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3', 'a_soak', 'a_soak_720', 'a_soak_10', 'a_soak_bad', 'a_soak_3x2', 'a_loop_gapneg')]
     [string]$Entry,
     [switch]$CompileOnly
 )
@@ -432,7 +432,7 @@ $Entries['a_soak_10'] = @{
                  '+DISK=out\soak_720_10one.img',
                  '+GOLDEN_IDX=out\g7210one\idx.mem',
                  '+GOLDEN_FB=out\g7210one\fb.mem',
-                 '+CASE=0', '+SEG_FRAMES=10',
+                 '+CASE=0', '+SEG_FRAMES=10', '+STOP_ON_ERR=1',
                  '+WD=20000000')
     Sources  = $Entries['a_loop'].Sources
 }
@@ -455,6 +455,27 @@ $Entries['a_soak_bad'] = @{
                  '+GOLDEN_FB=out\g720d2\fb.mem',
                  '+CASE=0', '+SEG_FRAMES=3',
                  '+WD=10000000')
+    Sources  = $Entries['a_loop'].Sources
+}
+
+# ---- 入口 12d: a_soak_3x2（P7-g2a 回归：720p 3 帧 × 2 条目，暂停+切段）----
+$Entries['a_soak_3x2'] = @{
+    Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
+                 'P7_CREDIT', 'CREDIT_TX', 'A_LOOP', 'A_PLAYER', 'A_SOAK',
+                 'SOAK_GMAX_16')
+    Stream   = 'out\soak_720_dbg0.yxv2'
+    Golden   = $false
+    Pre      = 'python -I tools\sim\soak_prep.py --tag soak_720_dbg_same --disk out\soak_720_dbg0.yxv2 out\soak_720_dbg0.yxv2 --play out\soak_720_dbg0.yxv2 out\soak_720_dbg0.yxv2 --disk-out out\soak_720_dbg_same.img --golden-dir out\g720d3'
+    PlusArgs = @('+STREAM=out\soak_720_dbg0.yxv2', '+LOOPS=2',
+                 '+FPP=3', '+HDR_EXPECT=2', '+RESET_EXPECT=1',
+                 '+WANT_FRAMES=6', '+CP_EXPECT=229956',
+                 '+BYTES_EXPECT=325694', '+GAP_CYC=2000000',
+                 '+DISK=out\soak_720_dbg_same.img',
+                 '+GOLDEN_IDX=out\g720d3\idx.mem',
+                 '+GOLDEN_FB=out\g720d3\fb.mem',
+                 '+CASE=6', '+SEG_FRAMES=3',
+                 '+PAUSE_BYTE1=147996', '+PAUSE_CYC=200000',
+                 '+WD=20000000')
     Sources  = $Entries['a_loop'].Sources
 }
 

@@ -907,6 +907,12 @@ module tb_yxvp_bboard;
     integer win_wr_cnt0 = 0, win_wr_cnt1 = 0;
     reg [1:0] rg_prev = 2'b00;
     integer gi, gfi, gwbase;
+`ifdef A_SOAK
+    // P7-g2a：首个金标/索引错误后保留到 f8 region（或 9 帧）再停，
+    // 以便抓全 f6/f7/f8 的 IXTR 轨迹；无错误则按 WANT_FRAMES 正常收尾。
+    integer soak_stop_on_err = 0, soak_err_seen = 0, soak_err_frame = -1;
+    reg soak_f8_region = 0;
+`endif
     // 分帧错误分布（YX6 排障）：igerr_cnt_f[f]=帧 f 索引窗错误数、首错偏移
     integer igerr_cnt_f [0:GMAX-1];
     integer igerr_first_i [0:GMAX-1];
@@ -972,6 +978,13 @@ module tb_yxvp_bboard;
                         golden_errs = golden_errs + 1;
                         gerr_cnt_f[frm] = gerr_cnt_f[frm] + 1;
                         if (gerr_first_b[frm] < 0) gerr_first_b[frm] = scan_band_no;
+`ifdef A_SOAK
+                        if (soak_stop_on_err && !soak_err_seen) begin
+                            soak_err_seen = 1; soak_err_frame = frm;
+                            $display("SOAK-STOP-REQ t=%0t kind=FB f=%0d b=%0d w=%0d sdram=%08h exp=%08h",
+                                     $time, frm, scan_band_no, k, gotw, expf);
+                        end
+`endif
                         if (golden_errs <= 8)
                             $display("GOLDEN-ERR b=%0d w=%0d sdram=%08h exp=%08h",
                                      scan_band_no, k, gotw, expf);
@@ -1584,6 +1597,14 @@ module tb_yxvp_bboard;
                          u_top.u_ixbuf.act, u_top.u_ixbuf.dst_base);
         end
     end
+
+    // STOP_ON_ERR：首个错误后保留到 f8 region（或 9 帧）再停，保住 f8 轨迹
+    always @(posedge clk100) begin
+        if (soak_stop_on_err && soak_err_seen && (frames_done >= 9)) begin
+            $display("=== TB-SUMMARY: FAIL (stop-on-err f=%0d) ===", soak_err_frame);
+            $finish;
+        end
+    end
 `endif
 
 `ifdef BBOARD_SYS
@@ -1599,6 +1620,7 @@ module tb_yxvp_bboard;
 `endif
             if (w == 0) win_wr_cnt0 = win_wr_cnt0 + 1; else win_wr_cnt1 = win_wr_cnt1 + 1;
 `ifdef A_SOAK
+            if (gfi == 8) soak_f8_region = 1;
             $display("IXTR-REGION t=%0t w=%0d gfi=%0d gfil=%0d commit=%0d rno=%0d",
                      $time, w, gfi, gfi_l, u_top.commit_no, u_top.rendered_no);
 `endif
@@ -1609,6 +1631,15 @@ module tb_yxvp_bboard;
                     idx_golden_errs = idx_golden_errs + 1;
                     loc = loc + 1;
                     if (igerr_first_i[gfi_l] < 0) igerr_first_i[gfi_l] = gi;
+`ifdef A_SOAK
+                    if (soak_stop_on_err && !soak_err_seen) begin
+                        soak_err_seen = 1; soak_err_frame = gfi_l;
+                        $display("SOAK-STOP-REQ t=%0t kind=IX f=%0d w=%0d i=%0d sdram=%08h exp=%04h",
+                                 $time, gfi_l, w, gi,
+                                 u_top.u_dram.sdram.mem[gwbase + gi],
+                                 gidx_mem[gfi_l*NBW + gi]);
+                    end
+`endif
                     if (idx_golden_errs <= 8)
                         $display("IGOLDEN-ERR f=%0d w=%0d i=%0d sdram=%08h exp=%04h",
                                  gfi, w, gi, u_top.u_dram.sdram.mem[gwbase + gi],
@@ -2122,6 +2153,7 @@ module tb_yxvp_bboard;
         if (!$value$plusargs("PAUSE_BYTE1=%d", soak_pause_byte1)) soak_pause_byte1 = 0;
         if (!$value$plusargs("PAUSE_BYTE2=%d", soak_pause_byte2)) soak_pause_byte2 = 0;
         if (!$value$plusargs("SWITCH_BYTE=%d", soak_switch_byte)) soak_switch_byte = 0;
+        if (!$value$plusargs("STOP_ON_ERR=%d", soak_stop_on_err)) soak_stop_on_err = 0;
 
         wait (init_done === 1'b1);
         wait (u_a_top.pl_dir_ready === 1'b1);

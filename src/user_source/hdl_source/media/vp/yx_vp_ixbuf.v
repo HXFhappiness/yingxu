@@ -59,6 +59,7 @@ module yx_vp_ixbuf #(
     reg        act;                      // active 缓冲号（0/1）
     reg        busy [0:1];               // busy[i] = 渲染器正在渲染缓冲 i（帧 k 用缓冲 k[0]）
     reg        pend_v, pend_kind;        // 挂起的帧宣布（非 READY 期间锁存）
+    reg        pend_fd;                 // P7-g2a: 挂起帧的 frame_done 已见
     reg [15:0] committed;                // 最后提交帧号（0 基；16'hffff = 无）
     reg [15:0] prev_rno;                 // 上次见过的渲染完成号（变更沿检测）
     wire       have_commit = (committed != 16'hffff);
@@ -126,7 +127,7 @@ module yx_vp_ixbuf #(
             phase <= PH_READY;
             act <= 1'b1;                        // 首帧补丁写 B0，维持"帧 k 在缓冲 k[0]"
             busy[0] <= 1'b0; busy[1] <= 1'b0;
-            pend_v <= 1'b0; pend_kind <= 1'b0;
+            pend_v <= 1'b0; pend_kind <= 1'b0; pend_fd <= 1'b0;
             committed <= 16'hffff;
             prev_rno <= 16'hffff;
             pf_wp <= 3'd0; pf_cnt <= 4'd0;
@@ -151,6 +152,16 @@ module yx_vp_ixbuf #(
                 prev_rno <= rendered_no;
             end
 
+            // ---- P7-g2a: frame_done 归属判定（挂起帧 vs 当前帧）----
+            //   挂起帧的 done 若落在上一帧 COPY 的剩余期间，旧实现把它写进
+            //   当前帧的 cp_fd；这里改记 pend_fd，待挂起帧 COPY 启动时继承。
+            if (frame_done) begin
+                if (pend_v && (phase != PH_COPY || cp_fd))
+                    pend_fd <= 1'b1;
+                else if (phase == PH_COPY)
+                    cp_fd <= 1'b1;
+            end
+
             // ---- 补丁 FIFO 推送 ----
             if (pf_push) begin
                 pf_mem[pf_wp] <= {ix_blk, ix_idx};
@@ -159,12 +170,12 @@ module yx_vp_ixbuf #(
 
             case (phase)
             PH_READY: begin
-                if (frame_done)
+                if (frame_done && !pend_v)
                     phase <= PH_DRAIN;
             end
 
             PH_COPY: begin
-                if (frame_done) cp_fd <= 1'b1;  // 补丁流终结（任意子状态可达）
+                // frame_done 的归属由上方统一判定（挂起帧 vs 当前帧）
                 if (busy[act ^ 1]) begin
                     cp_s <= CP_HOLD;            // 目标缓冲被渲染占用：整段暂停（补丁缓存于 pf/skid）
                 end else begin
@@ -236,9 +247,10 @@ module yx_vp_ixbuf #(
                     cp_s <= CP_HOLD;
                     cp_i <= 17'd0;
                     cp_wv <= 1'b0;
-                    cp_fd <= 1'b0;
+                    cp_fd <= pend_fd | frame_done; // P7-g2a: 继承挂起帧自己的 done（含 SWAP 当拍到达）
                 end
                 pend_v <= 1'b0;
+                pend_fd <= 1'b0;
             end
             default: phase <= PH_READY;
             endcase
@@ -254,6 +266,7 @@ module yx_vp_ixbuf #(
                 end else begin
                     pend_v    <= 1'b1;
                     pend_kind <= 1'b1;
+                    pend_fd   <= 1'b0;         // 槽位被新宣布覆盖：旧帧的 done 不属于新帧
                 end
             end
 
