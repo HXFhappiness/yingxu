@@ -103,7 +103,7 @@ SHA `d5135cd3fa16b5bc…`。它包含 30 帧流的 f0–f9（含 f7 ch=0），�
 | commit 单调无回退 | 修复后 10 帧 commit 0→9 单调（`nonmono=0`）；30×2 的 0→9 单调、未完成 |
 | A bytes = Σ 段 `byte_len` | 修复后 10 帧 `bytes=213812(want 213812=1*len: OK)`；30×2 未到 GATE |
 | B decoded frames = expected | 修复后 10 帧 `dec_frames=10 frames_done=10 bands=1800`（未修复时 f7 被 f8 覆盖跳过） |
-| 暂停期间无新视频字节 | 30×2 `SOAK-CHK pause-feed-stable bytes=357980` **通过**（未修复 RTL）；修复后由 `a_soak_3x2` 复验（§3.6） |
+| 暂停期间无新视频字节 | 30×2 `SOAK-CHK pause-feed-stable bytes=357980` **通过**（未修复 RTL）；修复后由 `a_soak_3x2` 复验（§3.6）。只覆盖帧头内 0.4 ms 暂停，板上秒级暂停两侧均有缺陷（§5） |
 | 切段前旧请求排空 | 未修复 3×2 调试样本通过；修复后由 `a_soak_3x2` 复验（§3.6） |
 | 默认段间静默 100 ms | 代码默认 `GAP_CYC=5,000,000`（100 ms@50M）未改；`A_PLAYER` 的 TB 实例覆写为 2,000,000（40 ms，测试参数，> B 实测 33 ms 排空 + 0.5 ms 看门狗），默认构建不变 |
 
@@ -325,27 +325,33 @@ a_soak_10 → a_soak_3x2 → p7 六档 → B 六入口 → 负对照两项）串
 ### 3.6 修复后回归（`tools/sim/p7g2a_reg_chain.sh`：串行、首个非 PASS 即中止）
 
 链日志每次运行写独立目录，不覆盖。同一份 B RTL（`yx_vp_ixdec.v`/`yx_vp_ixbuf.v`，
-即分支 `p7g2a-f7-frame-boundary` 的 `c302495`）共跑两条链：
+即分支 `p7g2a-f7-frame-boundary` 的 `c302495`）共跑三条链：
 
 - **链 1** `out/sim/p7g2a_chain_20261205_185238/chain.log`：sdctrl_sanity PASS →
   a_soak_10 **ALL PASS** → a_soak_3x2 在 resume 后 A 侧停发，人工终止，链中止
-  （原因见本节末，A 侧既有问题，与 B 修复无关）。
-- **链 2** `out/sim/p7g2a_chain_20261205_204511/chain.log`：从头重跑（a_soak_10 的
-  第二次独立 PASS 兼作可复现性证据），a_soak_3x2 的暂停点已改回 f1 帧头。逐项：
+  （原因见本节末“第一跑”，A 侧既有问题，与 B 修复无关）。
+- **链 2** `out/sim/p7g2a_chain_20261205_204511/chain.log`：a_soak_10 第二次独立
+  **ALL PASS**（GATE 各项与链 1 完全相同，到 f7 DONE 的 30 行 IXTR 逐行相同）→
+  a_soak_3x2 金标错位，人工终止（见本节末“第二跑”，暂停长度超过 B 看门狗）。
+- **链 3** `out/sim/p7g2a_chain_20261205_224903/chain.log`：`P7G2A_SKIP` 跳过
+  sdctrl_sanity / a_soak_10，a_soak_3x2 仍失败（暂停 0.8 ms，见下）。
+- **链 4** `out/sim/p7g2a_chain_20261206_124748/chain.log`：`PAUSE_CYC=20000`
+  （400 us）修正后，a_soak_3x2 **ALL PASS**，链继续跑 p7 六档 / B 六入口 /
+  负对照。逐项：
 
 | # | 入口 | 覆盖 | 结果 | 日志（`out/sim/`） |
 |---|---|---|---|---|
-| 1 | `sdctrl_sanity` | B 板 SDRAM 控制器回环（不含 vp RTL） | PASS（链 1） | `sdctrl_sanity_20261205_185238` |
-| 2 | `a_soak_10` | 720p 10 帧单段，含 f7 ch=0 | **ALL PASS**（链 1）；链 2 进行中 | `a_soak_10_20261205_185246` |
-| 3 | `a_soak_3x2` | 720p 3 帧×2 条目，暂停（f1 帧头）+切段 | 链 1 卡死（A 侧问题）；链 2 待跑 | `a_soak_3x2_20261205_201833` |
-| 4–9 | `p7_credit` 六档：default / cap0rel / cap4096 / cap8192 / loss7 / silent20 | credit 回传闭环 | 待跑 | `p7g2a_chain_20261205_204511/p7_<档>.log` |
+| 1 | `sdctrl_sanity` | B 板 SDRAM 控制器回环（不含 vp RTL） | PASS（链 1、链 2） | `sdctrl_sanity_20261205_185238` |
+| 2 | `a_soak_10` | 720p 10 帧单段，含 f7 ch=0 | **ALL PASS ×2**（链 1、链 2） | `a_soak_10_20261205_185246`、`_204520` |
+| 3 | `a_soak_3x2` | 720p 3 帧×2 条目，暂停（f1 帧头，400 us）+切段 | 链 1 卡死（A 侧）；链 2/3 金标错位（暂停超看门狗）；**链 4 ALL PASS** | `a_soak_3x2_201833`、`_221654`、`_224906`、`_20261206_124751` |
+| 4–9 | `p7_credit` 六档：default / cap0rel / cap4096 / cap8192 / loss7 / silent20 | credit 回传闭环 | 链 4 进行中 | `p7g2a_chain_20261206_124748/p7_<档>.log` |
 | 10–15 | `p6_e2e` `bboard_key` `bboard_sys` `bboard_sys_eth` `eth_stress` `eth_rx` | B 板入口（真实 5 帧流） | 待跑 | |
 | 16–17 | 负对照 `a_soak_bad` `a_loop_gapneg` | 坏字节 / 段间静默不足，必须 FAIL | 待跑 | |
 
 更早的 `out/sim/p7g2a_reg_chain_171739_prefix.log` 是只门控 `stream_ready` 的坏版本，
 a_soak_10 在 f2 FAIL 后链即中止，留作 §3.3 的记录。
 
-**a_soak_3x2 首跑卡死：A 侧既有问题，与 B 修复无关（已用基线 B RTL 对照）**
+**a_soak_3x2 第一跑卡死：A 侧既有问题，与 B 修复无关（已用基线 B RTL 对照）**
 
 - 现象（`a_soak_3x2_20261205_201833`）：暂停落在 147,999 字节，`SOAK-CHK
   pause-feed-stable` 通过；t=0.72M `op=resume` 后 A 侧再无任何 `MACPKT`，
@@ -367,6 +373,44 @@ a_soak_10 在 f2 FAIL 后链即中止，留作 §3.3 的记录。
   内，左右各留 2 字节余量），与本入口“停在 f1 帧头”的原意及 30×2 的暂停位置一致；
   金标/计数/`pause-feed-stable` 判据均未改。**A 侧问题本身未修**（超出 P7-g2a
   范围，涉及 A 板 RTL），记入 §5 待决。
+
+**a_soak_3x2 第二/三跑（链 2 `_221654`、链 3 `_224906`）：金标错位——暂停超过 B 的
+字节到达看门狗**
+
+- 现象：暂停落在 147,995（f1 帧头内），`pause-feed-stable` 通过，resume 后 A 侧
+  立刻把本段发完（t=0.75M 已 `byte=162847`）；但 B 侧 f1（fno=2）始终没有
+  `IXTR-DONE`，索引写计数 `ivc` 不再增长，到 A 播完第 0 段时 `commit=0 cpdeliv=0`。
+  第 1 段的 `YXV2` 到来后 `stream_reset`，解码器把第 1 段的 KEY 的补丁并进了 f1
+  那个卡住的 COPY（`IXTR-DONE fno=3 ... cpi=57593 cfd=0`），此后整条帧序列错位：
+  `IGOLDEN-ERR f=1 w=1 i=788 sdram=00000287 exp=018b`。签名与 f7 相同，机制不同。
+- 根因：TB 为缩短仿真把 `yx_b_hdr_parse` 的看门狗 `defparam` 成 50,000 拍 @clk100
+  （500 us；板上默认 5,000,000 拍 = 50 ms，`tb_yxvp_bboard.v`），而入口的暂停超过了它。
+  **注意 `PAUSE_CYC` 的单位是 `ref_clk`（50 MHz，20 ns）周期，不是 clk100**：
+  链 2 的 200000 = 4 ms、链 3 的 40000 = 0.8 ms，都 > 500 us；旧 v3 通过样本用的是
+  20000 = 400 us。链 3 的 `GATE ... hdrerr=1` 正是看门狗触发后 `S_MAGIC` 校验失败的
+  证据。暂停期间 hdr_parse 就按“段尾”回到
+  `S_MAGIC`，恢复后的本段余下字节被当成垃圾吞掉——所以 B 的 FIFO 一直空、A 能
+  把整段发完，而解码器停在 f1 的帧头里等字节。
+- 旁证：第 0 段内 `hdr_ok=1 rst=0` 不再变化，第 1 段开始后 `rst=1`；旧 v3 样本的
+  暂停只有 40,000 拍（`op=720-pause` → `op=resume` 间隔 4.0M 时基单位），当时没
+  触发。
+- 处置：`a_soak_3x2` 与 `a_soak`（30×2）的 `PAUSE_CYC` 统一改为 **20000**（400 us），
+  TB 默认值同改，`PAUSE_CYC ≥ 25000` 时打印 `SOAK-WARN`（含换算后的 us）。判据未
+  放松：金标、计数、`pause-feed-stable` 照旧。
+- 这同时是**板上真实缺陷的仿真证据**：板上看门狗 50 ms，用户暂停是秒级，必然
+  走同一条路（§5）。30×2 原入口的 4 ms 暂停同样会触发，若不改参数 30×2 必挂。
+- **链 4 的 `a_soak_3x2` 通过**（`a_soak_3x2_20261206_124751`，13:31:57）：
+  `SOAK-CHK pause-feed-stable bytes=147995`、resume 后 A 侧发完两段；GATE 全项 OK——
+  `hdr_ok=2 rst=1 commit=5 nonmono=0`、`dec_frames=6 frames_done=6 bands=1080`、
+  `golden=0 igold=0 cperr=0 hdrerr=0 scan=0 xz=0`、`cpdeliv=229956`、
+  `ok=227 drop=0 bytes=325694`。IXTR 显示第二段 KEY（fno=4）整帧直拷
+  （`cpi=57600 cfd=1`）、两个 DELTA（fno=5/6）各自 `cpi=56592`/0 且 done 在本帧 COPY 内。
+- **短诊断确认参数**（`p7g2a_3x2_diag_wd32_20261206_1240`，WD 降到 3.2M 只为快速
+  判点）：暂停 4,000,600,000 单位 = 20,003 ref 周期 = 400 us；resume 后 A 侧立刻发完
+  整段（`POLLAL t=500000 ok=114 bytes=155245 | byte=162847 frm=3`，与 v3 通过日志
+  逐字段相同）；`IXTR-DONE fno=2 ... cpi=56592` → `SWAP commit=1` →
+  `IXTR-REGION w=1 gfi=1 commit=1`，**0 条金标错误**。f1 的完成时刻
+  170813500000 与 10 帧流 f1 完全相同（同源前缀）。
 
 ---
 
@@ -394,11 +438,12 @@ a_soak_10 在 f2 FAIL 后链即中止，留作 §3.3 的记录。
 - 三段 2→3→1、三圈循环、DEGRADED 切段等 soak 用例（CASE=1–5/7）：它们的
   10/30 帧流都含 ch=0，走的是同一条已修复的帧边界路径，但本轮未跑，不写 PASS。
   暂停/切段由 `a_soak_3x2`、credit 低限/丢包/静默由 `p7_credit` 六档复验（§3.6）。
-- 暂停位置：30×2 的暂停是 `PAUSE_BYTE1=357977`（停在 357980，f15 帧头内，
-  DELTA），3×2 调试样本 `PAUSE_BYTE1=147992`（停在 ~147995，f1 帧头内）。两者都
-  只覆盖“帧头内暂停”；**帧体暂停被下一条的 A 侧问题挡住，未覆盖**；
-  **KEY 帧中点暂停未执行**。空目录/15 项/回绕/非 512 尾由既有 `a_player` 覆盖，
-  本轮未重跑（A RTL 未改）。
+- 暂停位置与长度：30×2 的暂停是 `PAUSE_BYTE1=357977`（停在 357980，f15 帧头内，
+  DELTA），3×2 调试样本 `PAUSE_BYTE1=147992`（停在 ~147995，f1 帧头内），两者
+  `PAUSE_CYC=20000`（400 us，短于 TB 给 B 的 500 us 看门狗）。即只覆盖“帧头内、
+  短暂停”；**帧体暂停**被 A 侧问题挡住、**长暂停**被 B 侧看门狗挡住，均未覆盖
+  （见下两条）；**KEY 帧中点暂停未执行**。空目录/15 项/回绕/非 512 尾由既有
+  `a_player` 覆盖，本轮未重跑（A RTL 未改）。
 - **新发现（A 侧，未修，待决）——帧体暂停后恢复，A 永久停发**：
   `yx_a_vq_sender.v` 的流截断兜底把“用户暂停”当成段尾（§3.6）。复现：
   `a_soak_3x2` 用旧 `PAUSE_BYTE1=147996`（停在 f1 帧体第 2 字节），基线 B RTL 与
@@ -408,12 +453,15 @@ a_soak_10 在 f2 FAIL 后链即中止，留作 §3.3 的记录。
   条件（player 的 `paused` 跨到 125M 域），兜底改为
   `paced && src_idle_flush && !src_valid && !src_paused`；需配一个“帧体暂停→
   恢复”的单测/入口（现有入口都停在帧头），并重跑 A 侧回归与 TD 时序。
-- **相关疑点（仅代码分析，未仿真验证）——长暂停与 B 侧看门狗**：
-  `yx_b_hdr_parse` 的字节到达看门狗是 50 ms；板上一次暂停通常远超 50 ms，B 会按
-  “段尾”回到 `S_MAGIC`，恢复后的帧体字节会被当垃圾吞掉直到下一个 `YXV2`。
-  本轮所有暂停用例都是 2 ms（`PAUSE_CYC=200000`），没有覆盖这一点。A 侧修好后
-  需要专门验证长暂停，届时可能需要“暂停期间保活”或 B 侧暂停感知之类的协议级
-  方案。
+- **新发现（B 侧，未修，待决）——暂停超过看门狗，B 丢弃本段余下数据**：
+  `yx_b_hdr_parse` 的字节到达看门狗（板上 50 ms）无法区分“段尾”和“用户暂停”：
+  暂停期间回到 `S_MAGIC`，恢复后的帧体字节被当垃圾吞到下一个 `YXV2`；解码器/
+  ixbuf 停在半帧里，下一段的 KEY 被并进卡住的 COPY，整条帧序列错位。
+  **已仿真证实**：`a_soak_3x2_20261205_221654`（TB 看门狗 0.5 ms、暂停 2 ms，
+  §3.6 第二跑）；板上暂停是秒级，必然触发。A、B 两侧的暂停问题要一起做协议级
+  方案（例如暂停/恢复带内信令 + B 侧暂停感知，或暂停期间保活），不是各自打补丁
+  能收口的。在那之前，soak 类入口的暂停只能测“帧头内、短于看门狗”的暂停
+  （`PAUSE_BYTE1` 落在帧头、`PAUSE_CYC=20000`），**这不代表板上暂停可用**。
 - 切段内容：长稳两个目录条目是同一条 `soak_720_0`。不同内容的 `soak_720_1` 在 B
   段间 `render_no` 复位处无法与单一全局金标对齐（§1.2），因此“切到不同内容并完整
   播放”未覆盖；切段机制/字节路径仍走完整 MENU→PLAY→暂停→GAP→PLAY。

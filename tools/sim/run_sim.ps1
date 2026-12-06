@@ -413,7 +413,7 @@ $Entries['a_soak'] = @{
                  '+GOLDEN_IDX=out\g720\idx.mem',
                  '+GOLDEN_FB=out\g720\fb.mem',
                  '+CASE=6', '+SEG_FRAMES=30',
-                 '+PAUSE_BYTE1=357977', '+PAUSE_CYC=200000',
+                 '+PAUSE_BYTE1=357977', '+PAUSE_CYC=20000',
                  '+WD=180000000')
     Sources  = $Entries['a_loop'].Sources
 }
@@ -464,6 +464,11 @@ $Entries['a_soak_bad'] = @{
 #   旧值 147996 会停到 147999 = f1 帧体第 2 字节：A 侧 yx_a_vq_sender 的
 #   "流截断兜底"（paced 且源空闲 → PS_DONE）把暂停当成段尾，恢复后永久停发
 #   （基线 B RTL 同样复现，见 docs §3.6）。那是 A 侧既有问题，本入口不覆盖帧体暂停。
+# ★ PAUSE_CYC=20000：单位是 ref_clk（50 MHz）周期 = 400 us，必须 < TB 给 B 的
+#   看门狗 50,000 clk100 = 500 us（板上 50 ms）。实测 200000（4 ms，链 2）与
+#   40000（0.8 ms，链 3）都在暂停期间触发看门狗：hdr_parse 回 S_MAGIC，恢复后
+#   本段余下字节被吞、hdr_err 置位、f1/f2 永不提交。旧通过样本 v3 用的正是
+#   20,000。a_soak（30×2）同步改为 20000。
 $Entries['a_soak_3x2'] = @{
     Defines  = @('BBOARD_SYS', 'BBOARD_ETH', 'YINGXU_SIM', 'P6_E2E',
                  'P7_CREDIT', 'CREDIT_TX', 'A_LOOP', 'A_PLAYER', 'A_SOAK',
@@ -479,7 +484,7 @@ $Entries['a_soak_3x2'] = @{
                  '+GOLDEN_IDX=out\g720d3\idx.mem',
                  '+GOLDEN_FB=out\g720d3\fb.mem',
                  '+CASE=6', '+SEG_FRAMES=3',
-                 '+PAUSE_BYTE1=147992', '+PAUSE_CYC=200000',
+                 '+PAUSE_BYTE1=147992', '+PAUSE_CYC=20000',
                  '+WD=20000000')
     Sources  = $Entries['a_loop'].Sources
 }

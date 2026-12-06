@@ -2014,7 +2014,7 @@ module tb_yxvp_bboard;
 
 `ifdef A_SOAK
     // ================= P7-g2 soak event driver =================
-    integer soak_case = 0, soak_seg_frames = 60, soak_pause_cyc = 200000;
+    integer soak_case = 0, soak_seg_frames = 60, soak_pause_cyc = 20000;
     integer soak_base_commit = 0;
     integer soak_pause_byte1 = 0, soak_pause_byte2 = 0, soak_switch_byte = 0;
     integer soak_round, soak_i, soak_waitc, soak_f0;
@@ -2149,7 +2149,15 @@ module tb_yxvp_bboard;
     initial begin : soak_keys
         if (!$value$plusargs("CASE=%d", soak_case))        soak_case = 1;
         if (!$value$plusargs("SEG_FRAMES=%d", soak_seg_frames)) soak_seg_frames = 60;
-        if (!$value$plusargs("PAUSE_CYC=%d", soak_pause_cyc))   soak_pause_cyc = 200000;
+        // ★ soak_pause_cyc 的单位是 ref_clk（50 MHz，20 ns）周期，不是 clk100！
+        //   B 侧看门狗被 defparam 成 50,000 clk100 = 500 us（板上 50 ms），故暂停
+        //   必须 < 25,000 ref 周期。否则 hdr_parse 在暂停期间回 S_MAGIC，恢复后
+        //   本段余下字节被当垃圾吞掉（hdr_err 置位、解码器停在半帧）。
+        //   实测：200000(4 ms)/40000(0.8 ms) 必挂；20000(0.4 ms) 为旧通过样本所用。
+        if (!$value$plusargs("PAUSE_CYC=%d", soak_pause_cyc))   soak_pause_cyc = 20000;
+        if ((soak_pause_byte1 != 0 || soak_pause_byte2 != 0) && soak_pause_cyc >= 25000)
+            $display("SOAK-WARN: PAUSE_CYC=%0d = %0d us >= B watchdog 500 us: B drops the rest of the segment after resume",
+                     soak_pause_cyc, soak_pause_cyc * 20 / 1000);
         if (!$value$plusargs("PAUSE_BYTE1=%d", soak_pause_byte1)) soak_pause_byte1 = 0;
         if (!$value$plusargs("PAUSE_BYTE2=%d", soak_pause_byte2)) soak_pause_byte2 = 0;
         if (!$value$plusargs("SWITCH_BYTE=%d", soak_switch_byte)) soak_switch_byte = 0;
