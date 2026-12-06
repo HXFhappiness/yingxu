@@ -117,7 +117,14 @@ module yingxu_vq_board_top #(
     output wire [1:0]  DRAM_CS_N,
     output wire        DRAM_CKE, DRAM_RAS_N, DRAM_CAS_N, DRAM_WE_N,
     output wire [3:0]  DRAM_DQM,
-    output wire        DRAM_CLK
+    output wire        DRAM_CLK,
+
+    // ---- P7-g2b：暂停/恢复控制通道 ----
+    //   USE_ETH（板级）构建：忽略本端口，pause_hold 来自内部 yx_b_eth_rx。
+    //   仿真构建（默认）：TB 从 yx_b_eth_rx 的 pause_hold 观测口注入。
+`ifndef USE_ETH
+    input  wire        pause_hold
+`endif
 );
     localparam BH       = H/4;             // 180
     localparam PIX_BAND = 4*W;             // 5120 像素/带
@@ -133,6 +140,9 @@ module yingxu_vq_board_top #(
     // ---- P7-c：credit 回传用到的两个观测信号（无论是否 CREDIT_TX 都声明，
     //      不用的构建里会被综合裁掉）----
     wire [15:0] eth_fifo_room_w;           // yx_b_eth_rx 字节 FIFO 空余（125M RX 域）
+`ifdef USE_ETH
+    wire        eth_pause_hold_w;          // P7-g2b：内部 ctrl_rx → hdr_parse
+`endif
     wire        eth_rx_clk125_w;           // yx_b_eth_rx 的 125M RX 域时钟
     wire ix_rdy_w;
 
@@ -459,8 +469,19 @@ module yingxu_vq_board_top #(
         .byte_cnt     (),
         .fifo_room    (eth_fifo_room_w),
         .desc_room    (),
-        .rx_clk125    (eth_rx_clk125_w)
+        .rx_clk125    (eth_rx_clk125_w),
+        .pause_hold   (eth_pause_hold_w),
+        .ctrl_pause_cnt (),
+        .ctrl_resume_cnt(),
+        .ctrl_bad_cnt   ()
     );
+`endif
+
+    // P7-g2b：pause_hold 来源——板上取内部 ctrl_rx，仿真取 TB 注入端口
+`ifdef USE_ETH
+    wire pause_hold_i = eth_pause_hold_w;
+`else
+    wire pause_hold_i = pause_hold;
 `endif
 
     yx_b_hdr_parse #(.W(W), .H(H), .CBSIZE(CBSIZE)) u_hdr (
@@ -473,7 +494,8 @@ module yingxu_vq_board_top #(
         .out_valid(hdr_v), .out_data(hdr_d), .out_ready(dec_rdy_w),
         .book_we(hdr_book_we), .book_wa(hdr_book_wa), .book_wd(hdr_book_wd),
         .hdr_ok(hdr_ok_w), .hdr_err(hdr_err_w),
-        .stream_reset(stream_reset_w)          // P7-d：看门狗 + 新片段头
+        .stream_reset(stream_reset_w),         // P7-d：看门狗 + 新片段头
+        .pause_hold(pause_hold_i)              // P7-g2b：暂停期间冻结看门狗
     );
 
     yx_b_ix_seq_wr #(.AW(AW), .NB(NB)) u_ixwr (

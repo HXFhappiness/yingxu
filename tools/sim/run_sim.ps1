@@ -49,7 +49,8 @@
 
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3', 'a_soak', 'a_soak_720', 'a_soak_10', 'a_soak_bad', 'a_soak_3x2', 'a_loop_gapneg')]
+    [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3', 'a_soak', 'a_soak_720', 'a_soak_10', 'a_soak_bad', 'a_soak_3x2', 'a_loop_gapneg',
+                     'a_soak_p1ms', 'a_soak_p20ms', 'a_soak_p100ms', 'a_soak_hdr', 'a_soak_key', 'a_soak_noc')]
     [string]$Entry,
     [switch]$CompileOnly
 )
@@ -293,7 +294,10 @@ $Entries['a_loop'] = @{
         "$VP\yx_a_vq_top.v",
         "$VP\yx_a_afifo.v",
         "$VP\yx_a_vqdir.v",
-        "$VP\yx_a_vq_player.v"
+        "$VP\yx_a_vq_player.v",
+        "$VP\yx_a_ctrl_tx.v",
+        "$VP\yx_b_ctrl_rx.v",
+        "$VP\yx_b_pause_hold.v"
     )
 }
 
@@ -484,10 +488,40 @@ $Entries['a_soak_3x2'] = @{
                  '+GOLDEN_IDX=out\g720d3\idx.mem',
                  '+GOLDEN_FB=out\g720d3\fb.mem',
                  '+CASE=6', '+SEG_FRAMES=3',
-                 '+PAUSE_BYTE1=147992', '+PAUSE_CYC=20000',
+                 '+PAUSE_BYTE1=147996', '+PAUSE_CYC=100000',
                  '+WD=20000000')
     Sources  = $Entries['a_loop'].Sources
 }
+
+# ---- P7-g2b：暂停/恢复协议变体（同一 3x2 用例，只改暂停位置/长度/开关）----
+#   ref_clk(50MHz) 拍：1 ms=50000, 2 ms=100000, 20 ms=1000000, 100 ms=5000000。
+#   有了控制通道 + 看门狗冻结，暂停长度不再受 B 0.5 ms 看门狗约束。
+$p3 = $Entries['a_soak_3x2']
+function New-SoakVariant([string]$base, [string]$from, [string]$to) {
+    $b = $Entries[$base]
+    $args2 = @($b.PlusArgs | ForEach-Object { $_ -replace $from, $to })
+    return @{
+        Defines  = $b.Defines
+        Stream   = $b.Stream
+        Golden   = $b.Golden
+        Pre      = $b.Pre
+        PlusArgs = $args2
+        Sources  = $b.Sources
+    }
+}
+# 帧体暂停 1 ms / 20 ms / 100 ms
+$Entries['a_soak_p1ms']   = New-SoakVariant 'a_soak_3x2' '\+PAUSE_CYC=\d+' '+PAUSE_CYC=50000'
+$Entries['a_soak_p20ms']  = New-SoakVariant 'a_soak_3x2' '\+PAUSE_CYC=\d+' '+PAUSE_CYC=1000000'
+$Entries['a_soak_p100ms'] = New-SoakVariant 'a_soak_3x2' '\+PAUSE_CYC=\d+' '+PAUSE_CYC=5000000'
+# 100 ms 暂停本身占 10M clk100 拍，放宽看门狗
+$Entries['a_soak_p100ms'].PlusArgs = @($Entries['a_soak_p100ms'].PlusArgs | ForEach-Object { $_ -replace '\+WD=\d+', '+WD=40000000' })
+# 帧头中暂停（f1 帧头 147993..147997，TB 按键晚 3 字节 → 停在 ~147995）
+$Entries['a_soak_hdr']    = New-SoakVariant 'a_soak_3x2' '\+PAUSE_BYTE1=\d+' '+PAUSE_BYTE1=147992'
+# KEY 帧中暂停（f0 KEY 帧体从 32793 起）
+$Entries['a_soak_key']    = New-SoakVariant 'a_soak_3x2' '\+PAUSE_BYTE1=\d+' '+PAUSE_BYTE1=100000'
+# 负对照：帧体暂停 2 ms 但不发 PAUSE（+NO_CTRL）→ B 看门狗触发，必须 FAIL
+$Entries['a_soak_noc']    = New-SoakVariant 'a_soak_3x2' '\+PAUSE_CYC=\d+' '+PAUSE_CYC=100000'
+$Entries['a_soak_noc'].PlusArgs += @('+NO_CTRL')
 
 $Cfg = $Entries[$Entry]
 

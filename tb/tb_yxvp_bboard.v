@@ -115,6 +115,10 @@ module tb_yxvp_bboard;
     wire eth_mdio_w;
     pullup (eth_mdio_w);
 
+    // ---- P7-g2b：控制通道观测（u_ethrx 解出，喂 B 顶层看门狗冻结）----
+    wire        b_pause_hold;
+    wire [15:0] b_ctrl_pause_cnt, b_ctrl_resume_cnt, b_ctrl_bad_cnt;
+
     yingxu_vq_board_top #(.W(W), .H(H), .CBSIZE(CBSIZE), .AW(AW)
 `ifdef BBOARD_SYS
                           , .SIM_ABSTRACT(0)
@@ -138,7 +142,8 @@ module tb_yxvp_bboard;
         .DRAM_DQ(DRAM_DQ), .DRAM_ADDR(DRAM_ADDR), .DRAM_BA(DRAM_BA),
         .DRAM_CS_N(DRAM_CS_N), .DRAM_CKE(DRAM_CKE), .DRAM_RAS_N(DRAM_RAS_N),
         .DRAM_CAS_N(DRAM_CAS_N), .DRAM_WE_N(DRAM_WE_N), .DRAM_DQM(DRAM_DQM),
-        .DRAM_CLK(DRAM_CLK)
+        .DRAM_CLK(DRAM_CLK),
+        .pause_hold(b_pause_hold)
     );
 
     // ================= 以太网 UDP 入口（P4，-DBBOARD_ETH）=================
@@ -359,7 +364,11 @@ module tb_yxvp_bboard;
         .byte_cnt     (eth_byte_cnt),
         .fifo_room    (eth_room),
         .desc_room    (eth_desc_room),
-        .rx_clk125    ()
+        .rx_clk125    (),
+        .pause_hold   (b_pause_hold),
+        .ctrl_pause_cnt  (b_ctrl_pause_cnt),
+        .ctrl_resume_cnt (b_ctrl_resume_cnt),
+        .ctrl_bad_cnt    (b_ctrl_bad_cnt)
     );
 
     // ---- 发送侧 FCS（复用厂商 CRC 件，与 RX 同口径）----
@@ -759,6 +768,9 @@ module tb_yxvp_bboard;
         .phy_rxcr_r   (),
         .dbg_gmii_txd (a_loop_txd),
         .dbg_gmii_txen(a_loop_txen),
+        .ctrl_en      (a_ctrl_en),
+        .dbg_ctrl_pkt_cnt  (a_ctrl_pkt_cnt),
+        .dbg_ctrl_pause_cnt(a_ctrl_pause_cnt),
 `ifdef A_PLAYER
         .dbg_rd_start (a_pl_rd_start),
         .dbg_rd_sector(a_pl_rd_sector),
@@ -781,6 +793,12 @@ module tb_yxvp_bboard;
             a_loop_inj_room   <= init_done ? cr_room_min : 16'd0;
         end
     end
+
+    // ---- P7-g2b：暂停控制通道开关（+NO_CTRL = 不发 PAUSE，负对照）----
+    //   发 PAUSE 时 B 的看门狗冻结；不发时 2 ms 暂停必然触发 0.5 ms 看门狗 → FAIL。
+    reg a_ctrl_en = 1'b1;
+    initial if ($test$plusargs("NO_CTRL")) a_ctrl_en = 1'b0;
+    wire [15:0] a_ctrl_pkt_cnt, a_ctrl_pause_cnt;
 
     // ---- 一次性停滞转储：pass 0 发完后 200k 拍看 A 发送器内部 ----
     reg     a_loop_dbg_done = 1'b0;
@@ -2015,6 +2033,7 @@ module tb_yxvp_bboard;
 `ifdef A_SOAK
     // ================= P7-g2 soak event driver =================
     integer soak_case = 0, soak_seg_frames = 60, soak_pause_cyc = 20000;
+    integer soak_p0 = 0;                    // 暂停时刻的数据包计数（暂停冻结判据）
     integer soak_base_commit = 0;
     integer soak_pause_byte1 = 0, soak_pause_byte2 = 0, soak_switch_byte = 0;
     integer soak_round, soak_i, soak_waitc, soak_f0;
@@ -2109,18 +2128,32 @@ module tb_yxvp_bboard;
                 @(posedge ref_clk); soak_waitc = soak_waitc + 1;
             end
             soak_f0 = u_a_top.pl_fed_bytes;
+            soak_p0 = a_loop_tx_pkt;
             soak_ev(tag);
+            $display("SOAK-CTRL paused: a_ctrl_pause_tx=%0d b_ctrl_pause_rx=%0d b_ctrl_resume_rx=%0d b_ctrl_bad=%0d paused_125=%b ctl_st=%0d pend=%0d armed=%b en=%b",
+                     a_ctrl_pause_cnt, b_ctrl_pause_cnt, b_ctrl_resume_cnt, b_ctrl_bad_cnt,
+                     u_a_top.paused_125, u_a_top.u_ctrl_tx.st, u_a_top.u_ctrl_tx.pending,
+                     u_a_top.u_ctrl_tx.armed, u_a_top.u_ctrl_tx.enable);
             repeat (soak_pause_cyc) @(posedge ref_clk);
             if (u_a_top.pl_fed_bytes === soak_f0)
                 $display("SOAK-CHK pause-feed-stable bytes=%0d", soak_f0);
             else
                 $display("SOAK-CHK pause-FEED-CHANGED %0d -> %0d",
                          soak_f0, u_a_top.pl_fed_bytes);
+            // A 在暂停期间最多只允许正在发的那一个分片收尾
+            $display("SOAK-CHK pause-tx-frozen dpkt=%0d hold=%b b_pause_rx=%0d be=%b tbusy=%b frag=%0d dq=%0d pkt=%0d",
+                     a_loop_tx_pkt - soak_p0, b_pause_hold, b_ctrl_pause_cnt,
+                     u_a_top.snd_buf_empty_w, u_a_top.snd_tx_busy_w,
+                     u_a_top.u_sender.frag_cnt, u_a_top.u_ctrl_tx.data_idle_cnt,
+                     a_ctrl_pkt_cnt);
             soak_pp;
             soak_waitc = 0;
             while ((u_a_top.pl_paused !== 1'b0) && (soak_waitc < 2000000)) begin
                 @(posedge ref_clk); soak_waitc = soak_waitc + 1;
             end
+            $display("SOAK-CTRL resumed: a_ctrl_pause_tx=%0d b_ctrl_resume_rx=%0d hold=%b paused_125=%b ctl_pkt=%0d",
+                     a_ctrl_pause_cnt, b_ctrl_resume_cnt, b_pause_hold,
+                     u_a_top.paused_125, a_ctrl_pkt_cnt);
             soak_ev("resume");
         end
     endtask

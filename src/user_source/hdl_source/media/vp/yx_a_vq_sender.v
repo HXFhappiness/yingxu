@@ -148,6 +148,20 @@ module yx_a_vq_sender #(
     input  wire [7:0]  src_data,
     output wire        src_ready,
 
+    // ---- P7-g2b：暂停/恢复协议 ----
+    //   src_paused = 用户暂停（已同步到 125M）。暂停期间：
+    //     · 不触发"流截断兜底"（否则恢复后只认新段 'Y'，永久停发）；
+    //     · 不清 frag_mem、不跳 PS_DONE、Bresenham 累加器冻结；
+    //     · idle_cnt 归零（恢复后重新给满 FLUSH_IDLE 的宽限）。
+    input  wire        src_paused,
+    //   ctrl_busy = 控制包正在占用 GMII（整包仲裁，控制优先）
+    input  wire        ctrl_busy,
+    //   tx_busy   = 数据发送器非空（含包间隔），给 ctrl_tx 让路判定用
+    output wire        tx_busy,
+    //   buf_empty = 分片 FIFO 已排空（PAUSE 必须等它，否则控制包会插在
+    //               "整片 + 残余片" 之间，随后到达的数据把 B 的 hold 清掉）
+    output wire        buf_empty,
+
     output wire        gmii_tx_clk,
     output wire [7:0]  gmii_txd,
     output wire        gmii_txen,
@@ -235,6 +249,7 @@ module yx_a_vq_sender #(
     always @(posedge clk125 or posedge rst_p) begin
         if (rst_p)                     idle_cnt <= 16'd0;
         else if (src_valid)            idle_cnt <= 16'd0;
+        else if (src_paused)           idle_cnt <= 16'd0;   // P7-g2b：暂停即清零
         else if (idle_cnt != 16'hffff) idle_cnt <= idle_cnt + 16'd1;
     end
 
@@ -347,7 +362,7 @@ module yx_a_vq_sender #(
         if (rst_p) begin
             acc       <= 32'd0;
             pace_tick <= 1'b0;
-        end else if (paced && !flush_req) begin
+        end else if (paced && !flush_req && !src_paused) begin
             if (acc >= period) begin
                 acc       <= acc_clr ? 32'd0 : (acc - period);
                 pace_tick <= 1'b1;
@@ -369,7 +384,8 @@ module yx_a_vq_sender #(
 
 
     // flush 置位条件（窗口收尾 / 流截断兜底），供单驱动点使用
-    wire flush_set = win_last || (paced && src_idle_flush && !src_valid);
+    wire flush_set = win_last ||
+                     (paced && src_idle_flush && !src_valid && !src_paused);
 
     // =========================================================================
     // 4) 解析状态机
@@ -522,7 +538,9 @@ module yx_a_vq_sender #(
                                         ? pro_prod_r : PRO_CYC;
 
             // 兜底：流被截断时不要在窗口里死等
-            if (paced && src_idle_flush && !src_valid) begin
+            // ★ P7-g2b：用户暂停不算"流被截断"——暂停只停 SD 取数，
+            //   frag_mem/解析状态全部保持，恢复后从原字节继续。
+            if (paced && src_idle_flush && !src_valid && !src_paused) begin
                 ps <= PS_DONE;
             end
 
@@ -631,6 +649,9 @@ reg tail_ok_r;
     end
 
     reg  [2:0]  st;
+    // 数据发送器非空（含 S_GAP：厂商核还在 TX_DELAY）→ 给 ctrl_tx 让路
+    assign tx_busy = (st != S_IDLE);
+    assign buf_empty = frag_empty;
     reg  [7:0]  gap_cnt;
     reg         tx_en_pulse;
     reg  [15:0] frag_bytes;
@@ -704,9 +725,10 @@ reg tail_ok_r;
             case (st)
             S_IDLE: begin
                 // 满片优先；否则帧/序幕末尾或源空闲后把残余发出
+                // ★ P7-g2b：ctrl_busy=1 时让出 GMII（整包仲裁，控制优先）。
                 if ((frag_full || (flush_req && !frag_empty) ||
                     (src_idle_flush && !frag_empty)) &&
-                    (credit_go_r || tail_ok_r)) begin
+                    (credit_go_r || tail_ok_r) && !ctrl_busy) begin
                     // ★ 必须 {4'b0, frag_cnt}：frag_cnt 是 12 位，越界位选在
                     //   iverilog 下返回 X 且不告警 → FSM 永久挂死。
                     frag_bytes  <= frag_full ? FRAG_LEN : {4'b0, frag_cnt};

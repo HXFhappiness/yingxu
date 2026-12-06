@@ -70,7 +70,15 @@ module yx_b_eth_rx #(
     output wire [31:0] byte_cnt,        // 100M 域：已转发字节
     output wire [15:0] fifo_room,       // 125M 域：字节 FIFO 空余（发送端节流用）
     output wire [15:0] desc_room,       // 125M 域：描述符 FIFO 空余（P7-b credit 用）
-    output wire        rx_clk125        // 厂商 BUFG 输出（观测）
+    output wire        rx_clk125,       // 厂商 BUFG 输出（观测）
+
+    // ---- P7-g2b：暂停/恢复控制通道（UDP 5002）----
+    //   pause_hold = 1：收到 PAUSE，且其后尚无任何视频字节（clk100 域电平）。
+    //   接 yx_b_hdr_parse，暂停期间冻结字节到达看门狗。
+    output wire        pause_hold,
+    output wire [15:0] ctrl_pause_cnt,  // 收到的 PAUSE 包数（含重发）
+    output wire [15:0] ctrl_resume_cnt, // 收到的 RESUME 包数
+    output wire [15:0] ctrl_bad_cnt     // 校验失败/长度不符/CRC 错的控制包
 );
 
     localparam DEPTH = (1 << FIFO_AW);
@@ -136,6 +144,48 @@ module yx_b_eth_rx #(
         .gmii_rxd           (gmii_rxd_i)
     );
     assign rx_clk125 = clk125;
+
+    // =====================================================================
+    // 2b) P7-g2b：暂停/恢复控制 RX（第二个厂商核实例，端口 5002）
+    //     视频核与本源核各自按 local_port 过滤：非本端口的包在 RX_UDP_HEADER
+    //     阶段即回 IDLE，不产生 one_pkt_done/pkt_error（已核对厂商 FSM），
+    //     故控制包不影响视频通路的 pkt_ok/pkt_drop 计数。
+    // =====================================================================
+    wire        ctrl_pause_lvl;     // 控制核 125M 域电平
+    wire        ctrl_pause_pulse;
+    wire [15:0] ctrl_pause_cnt_w, ctrl_resume_cnt_w, ctrl_bad_cnt_w;
+
+    yx_b_ctrl_rx #(
+        .LOCAL_PORT (16'd5002)
+    ) u_ctrl (
+        .rst_n        (rst_n),
+        .gmii_rx_clk  (gmii_clk_i),
+        .gmii_rxd     (gmii_rxd_i),
+        .gmii_rxdv    (gmii_rxdv_i),
+        .local_mac    (local_mac),
+        .local_ip     (local_ip),
+        .pause_lvl    (ctrl_pause_lvl),
+        .pause_pulse  (ctrl_pause_pulse),
+        .pause_cnt    (ctrl_pause_cnt_w),
+        .resume_cnt   (ctrl_resume_cnt_w),
+        .hb_cnt       (),
+        .bad_cnt      (ctrl_bad_cnt_w),
+        .last_seq     (),
+        .rx_clk125    ()
+    );
+    assign ctrl_pause_cnt  = ctrl_pause_cnt_w;
+    assign ctrl_resume_cnt = ctrl_resume_cnt_w;
+    assign ctrl_bad_cnt    = ctrl_bad_cnt_w;
+
+    // pause_lvl（125M 电平）→ clk100 的保持电平（2FF + 数据到达自动清）。
+    yx_b_pause_hold u_pause_hold (
+        .clk        (clk100),
+        .rst_n      (rst_n),
+        .pause_lvl   (ctrl_pause_lvl),
+        .pause_pulse (ctrl_pause_pulse),
+        .data_valid  (stream_valid),
+        .pause_hold (pause_hold)
+    );
 
     // =====================================================================
     // 3) 域复位（异步置位 / 同步释放）

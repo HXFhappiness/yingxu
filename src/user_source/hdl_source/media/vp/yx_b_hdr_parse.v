@@ -51,7 +51,13 @@ module yx_b_hdr_parse #(
     // ---- P7-d：片段重同步 ----
     //   连续 IDLE_TMO_CYC 拍无有效字节 → 认为一段播完，回到 S_MAGIC 等新头；
     //   之后真正认到 "YXV2" 时打一拍 stream_reset（给 ixdec 回 S_HDR0）。
-    output reg         stream_reset
+    output reg         stream_reset,
+
+    // ---- P7-g2b：暂停/恢复控制通道（UDP 5002 → yx_b_ctrl_rx）----
+    //   pause_hold=1 时冻结字节到达看门狗：区分"用户暂停"与"段尾"。
+    //   暂停长短不受 IDLE_TMO_CYC 限制；RESUME 丢失时，第一字节到达会由
+    //   yx_b_eth_rx 侧清 pause_hold（本模块只读取，不参与清除）。
+    input  wire        pause_hold
 );
     localparam S_MAGIC = 3'd0, S_PARAM = 3'd1,
                S_CB    = 3'd3, S_PASS  = 3'd4, S_ERR   = 3'd5;
@@ -116,14 +122,17 @@ module yx_b_hdr_parse #(
             //   看门狗：只有"已经离开 S_MAGIC"才计时（等头时本来就空闲）
             //   ★ 计时基准仍是入口字节"到达"(in_valid)，不是 skid 消费：否则
             //     下游 50 ms 级反压时 skid 满载会被误判成段尾。
-            if (in_valid) idle_cnt <= 23'd0;
+            //   ★ P7-g2b：pause_hold=1（用户暂停）时冻结计数，不触发看门狗；
+            //     恢复后从冻结值继续计时，等于把暂停期间"时间静止"。
+            if (in_valid)                  idle_cnt <= 23'd0;
+            else if (pause_hold)           idle_cnt <= idle_cnt;          // 冻结
             else if (idle_cnt != IDLE_TMO_CYC[22:0]) idle_cnt <= idle_cnt + 23'd1;
 
             //   超时条件先打一拍（to_r）：否则 `st != S_MAGIC && idle_cnt >= TMO`
             //   直接进 st 的次态锥，实测把 clk100 域 SWNS 从 +0.228 拖到 −0.344
             //   （最差路径 u_ethrx/u_bfifo → u_hdr/st_reg[2]）。
             to_c <= (idle_cnt >= IDLE_TMO_CYC[22:0]);          // 比较单独成级
-            to_r <= (!in_valid && (st != S_MAGIC) && to_c);
+            to_r <= (!in_valid && !pause_hold && (st != S_MAGIC) && to_c);
             //   超时 → 回 S_MAGIC 等新片段（hdr_err 保持 sticky，不掩盖真错）
             if (to_r) begin
                 st      <= S_MAGIC;

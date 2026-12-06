@@ -131,6 +131,12 @@ module yx_a_vq_top #(
     output wire        phy_cfg_skip,
     output wire [15:0] phy_rxcr_r,
 
+    // ---- P7-g2b：暂停控制通道 ----
+    //   ctrl_en=1 正常发 PAUSE/RESUME；TB 的 +NO_CTRL 负对照置 0。
+    input  wire        ctrl_en,
+    output wire [15:0] dbg_ctrl_pkt_cnt,   // 已发控制包（观测）
+    output wire [15:0] dbg_ctrl_pause_cnt, // 其中 PAUSE（含 10 ms 重发）
+
     // ---- 调试：sender 内部 GMII（TB 用；硬件悬空）----
     output wire [7:0]  dbg_gmii_txd,
     output wire        dbg_gmii_txen,
@@ -396,8 +402,52 @@ module yx_a_vq_top #(
     // 2) 发送器（125M TX 域，credit 驱动）
     // =====================================================================
     wire        gmii_tx_clk;
-    wire [7:0]  gmii_txd;
+    wire [7:0]  gmii_txd;               // 整包 mux 后的最终 GMII（→ RGMII TX）
     wire        gmii_txen;
+
+    // ---- P7-g2b：数据 / 控制两核整包仲裁 ----
+    //   控制包优先：ctrl_busy（armed|tx_en_pulse|st!=IDLE）接 sender，
+    //   sender 在 S_IDLE 见到 ctrl_busy 就让路；ctrl_tx 只在 data_busy
+    //   （tx_busy）连续 4 拍为 0 时起包。两核互斥，线上无重叠。
+    wire [7:0]  snd_txd, ctl_txd;
+    wire        snd_txen, ctl_txen;
+    wire        ctrl_busy_w;            // 控制核占用（→ sender）
+    wire        snd_tx_busy_w;          // 数据核非空（→ ctrl_tx）
+    wire        snd_buf_empty_w;        // 分片 FIFO 排空（→ ctrl_tx）
+
+    assign gmii_txd  = ctl_txen ? ctl_txd : snd_txd;
+    assign gmii_txen = ctl_txen | snd_txen;
+
+    // 用户暂停：clk50（播放器）→ 125M 两级同步
+    reg  [1:0] paused_ff;
+    always @(posedge clk125 or posedge rst_p)
+        if (rst_p) paused_ff <= 2'b00;
+        else       paused_ff <= {paused_ff[0], pl_paused};
+    wire paused_125 = paused_ff[1];
+
+    yx_a_ctrl_tx #(
+        .DST_MAC  (DST_MAC),
+        .DST_IP   (DST_IP),
+        .DST_PORT (16'd5002),
+        .SRC_MAC  (SRC_MAC),
+        .SRC_IP   (SRC_IP),
+        .SRC_PORT (16'd5002)
+    ) u_ctrl_tx (
+        .clk125        (clk125),
+        .rst_p         (rst_p),
+        .paused        (paused_125),
+        .enable        (ctrl_en),
+        .data_busy     (snd_tx_busy_w),
+        .buf_empty     (snd_buf_empty_w),
+        .gmii_tx_clk   (),
+        .gmii_txd      (ctl_txd),
+        .gmii_txen     (ctl_txen),
+        .ctrl_busy     (ctrl_busy_w),
+        .ctrl_pkt_cnt  (dbg_ctrl_pkt_cnt),
+        .ctrl_seq      (),
+        .pause_tx_cnt  (dbg_ctrl_pause_cnt),
+        .resume_tx_cnt ()
+    );
 
     wire        cr_update_cdc;
     wire [15:0] cr_room_cdc;
@@ -428,8 +478,12 @@ module yx_a_vq_top #(
         .src_data       (fifo_rd_data),
         .src_ready      (snd_src_ready),
         .gmii_tx_clk    (gmii_tx_clk),
-        .gmii_txd       (gmii_txd),
-        .gmii_txen      (gmii_txen),
+        .gmii_txd       (snd_txd),
+        .gmii_txen      (snd_txen),
+        .src_paused     (paused_125),
+        .ctrl_busy      (ctrl_busy_w),
+        .tx_busy        (snd_tx_busy_w),
+        .buf_empty      (snd_buf_empty_w),
         .tx_byte_cnt    (tx_byte_cnt),
         .tx_pkt_cnt     (tx_pkt_cnt),
         .tx_short_cnt   (tx_short_cnt_w),
