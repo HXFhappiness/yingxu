@@ -95,16 +95,16 @@ SHA `d5135cd3fa16b5bc…`。它包含 30 帧流的 f0–f9（含 f7 ch=0），�
 
 | 判据 | 结果 |
 |---|---|
-| `TB-SUMMARY: ALL PASS` | 30×2：**未达到**（f7 FAIL，进程终止，无 summary）；未修复 10 帧：`FAIL (stop-on-err f=7)`；**修复后 `a_soak_10`：ALL PASS**（`a_soak_10_20261205_185246`） |
-| `golden=0` / `igold=0` | 30×2 与未修复 10 帧均在 f7 出错（**RTL**，§3.2/§3.3）；修复后 10 帧 `golden=0 igold=0`，f7/f8/f9 窗口均正确 |
-| `scan=0` / `axerr=0` / `xz=0` | 修复后 10 帧 `scan=0 axerr=0 xz=0`；30×2 未到 GATE |
-| `drop=0` | 修复后 10 帧 `GATE-ETH drop=0`；30×2 至 t=15M 为 0、未完成 |
-| `hdrerr=0` / `cperr=0` | 修复后 10 帧 `hdrerr=0 cperr=0`，全程无 `IXBUF-CPERR` |
-| commit 单调无回退 | 修复后 10 帧 commit 0→9 单调（`nonmono=0`）；30×2 的 0→9 单调、未完成 |
-| A bytes = Σ 段 `byte_len` | 修复后 10 帧 `bytes=213812(want 213812=1*len: OK)`；30×2 未到 GATE |
-| B decoded frames = expected | 修复后 10 帧 `dec_frames=10 frames_done=10 bands=1800`（未修复时 f7 被 f8 覆盖跳过） |
-| 暂停期间无新视频字节 | 30×2 `SOAK-CHK pause-feed-stable bytes=357980` **通过**（未修复 RTL）；修复后由 `a_soak_3x2` 复验（§3.6）。只覆盖帧头内 0.4 ms 暂停，板上秒级暂停两侧均有缺陷（§5） |
-| 切段前旧请求排空 | 未修复 3×2 调试样本通过；修复后由 `a_soak_3x2` 复验（§3.6） |
+| `TB-SUMMARY: ALL PASS` | **修复后 15 个正向入口全 PASS**：`a_soak_10`×2、`a_soak_3x2`、p7 六档、`p6_e2e`、B 五入口（§3.6 链 4）。30×2 未用修复后 RTL 重跑 |
+| `golden=0` / `igold=0` | 修复后 `a_soak_10`、`a_soak_3x2`、p7 六档均 `golden=0 igold=0`（f7/f8/f9 窗口正确，§3.3）；负对照 `a_soak_bad` 为 24/3（按预期） |
+| `scan=0` / `axerr=0` / `xz=0` | 修复后全部正向入口 `scan=0 axerr=0 xz=0` |
+| `drop=0` | 修复后全部正向入口 `drop=0`（含 30×2 入口的 3×2、六档 credit、`eth_stress`） |
+| `hdrerr=0` / `cperr=0` | 修复后正向入口全 `hdrerr=0 cperr=0`、无 `IXBUF-CPERR`；3×2 早期超看门狗那两跑曾为 `hdrerr=1`（§3.6，参数问题已修） |
+| commit 单调无回退 | 全部正向入口 `nonmono=0`（10 帧 0→9、3×2 0→5、B 入口 0→4） |
+| A bytes = Σ 段 `byte_len` | 10 帧 213812、3×2 325694、B 入口 297989、负对照 312776 全部与期望一致 |
+| B decoded frames = expected | 10 帧 10/10、3×2 6/6、B 入口 5/5（未修复时 f7 被 f8 覆盖跳过） |
+| 暂停期间无新视频字节 | `a_soak_3x2` `SOAK-CHK pause-feed-stable bytes=147995` **通过**（§3.6）。只覆盖帧头内 400 us 暂停；板上秒级暂停 A/B 两侧均有缺陷（§5） |
+| 切段前旧请求排空 | `a_soak_3x2` **通过**：`hdr_ok=2 rst=1 commit=5`、`cpdeliv=229956`（§3.6） |
 | 默认段间静默 100 ms | 代码默认 `GAP_CYC=5,000,000`（100 ms@50M）未改；`A_PLAYER` 的 TB 实例覆写为 2,000,000（40 ms，测试参数，> B 实测 33 ms 排空 + 0.5 ms 看门狗），默认构建不变 |
 
 ### 3.1 720p 3×2 调试样本（先跑最小可判别）
@@ -319,13 +319,20 @@ a_soak_10 → a_soak_3x2 → p7 六档 → B 六入口 → 负对照两项）串
   B 0.5 ms 看门狗）必须 `hdr_ok=1/rst=0` 并 FAIL。
 - **坏码流字节**：把 `soak_720_dbg0` 偏移 50,001 的 1 bit 翻转，用原 3 帧金标跑
   `a_soak_bad`（`CASE=0`），必须 `golden>0/igold>0` 并 FAIL。
-- 两条负对照已排在修复后回归链末尾（§3.6），要求以 FAIL 收尾（链脚本
-  `entry_must_fail`：verdict 不是 FAIL 即 `NEG-BAD` 中止）；结果待补。
+- 两条负对照在链 4 末尾执行，**都按预期 FAIL**（`NEG-OK`）：
+  - `a_soak_bad`：`GATE ... golden=24(want 0:BAD) igold=3(want 0:BAD)`，其余门禁
+    （`hdr_ok/commit/cpdeliv/drop/bytes`）全 OK —— 坏字节只让金标失败，没有连带
+    其它判据，说明门禁能定位内容错误。
+  - `a_loop_gapneg`：`hdr_ok=1(want 2:BAD) stream_reset=0(want 1:BAD)
+    commit=2(want 3:BAD) dec_frames=3(want 4:BAD) golden=303500`，而 `drop=0`、
+    `bytes=312776(want 312776: OK)`——字节全到但 B 没有重同步，第二段的帧头被当
+    帧体，与“段间静默必须 > 看门狗”的设计一致。
+  - 结论：两条负对照证明判据没有被放松，正对照的 PASS 有判别力。
 
 ### 3.6 修复后回归（`tools/sim/p7g2a_reg_chain.sh`：串行、首个非 PASS 即中止）
 
 链日志每次运行写独立目录，不覆盖。同一份 B RTL（`yx_vp_ixdec.v`/`yx_vp_ixbuf.v`，
-即分支 `p7g2a-f7-frame-boundary` 的 `c302495`）共跑三条链：
+即分支 `p7g2a-f7-frame-boundary` 的 `c302495`）共跑四条链：
 
 - **链 1** `out/sim/p7g2a_chain_20261205_185238/chain.log`：sdctrl_sanity PASS →
   a_soak_10 **ALL PASS** → a_soak_3x2 在 resume 后 A 侧停发，人工终止，链中止
@@ -344,9 +351,23 @@ a_soak_10 → a_soak_3x2 → p7 六档 → B 六入口 → 负对照两项）串
 | 1 | `sdctrl_sanity` | B 板 SDRAM 控制器回环（不含 vp RTL） | PASS（链 1、链 2） | `sdctrl_sanity_20261205_185238` |
 | 2 | `a_soak_10` | 720p 10 帧单段，含 f7 ch=0 | **ALL PASS ×2**（链 1、链 2） | `a_soak_10_20261205_185246`、`_204520` |
 | 3 | `a_soak_3x2` | 720p 3 帧×2 条目，暂停（f1 帧头，400 us）+切段 | 链 1 卡死（A 侧）；链 2/3 金标错位（暂停超看门狗）；**链 4 ALL PASS** | `a_soak_3x2_201833`、`_221654`、`_224906`、`_20261206_124751` |
-| 4–9 | `p7_credit` 六档：default / cap0rel / cap4096 / cap8192 / loss7 / silent20 | credit 回传闭环 | 链 4 进行中 | `p7g2a_chain_20261206_124748/p7_<档>.log` |
-| 10–15 | `p6_e2e` `bboard_key` `bboard_sys` `bboard_sys_eth` `eth_stress` `eth_rx` | B 板入口（真实 5 帧流） | 待跑 | |
-| 16–17 | 负对照 `a_soak_bad` `a_loop_gapneg` | 坏字节 / 段间静默不足，必须 FAIL | 待跑 | |
+| 4 | `p7_credit default` | credit 回传闭环（默认） | ALL PASS（14:18:09） | `chain_..._124748/p7_default.log` |
+| 5 | `p7_credit cap0rel` (`CR_CAP=0 CR_CAP_REL=3000`) | credit 上限/释放 | ALL PASS（14:59:48） | `p7_cap0rel.log` |
+| 6 | `p7_credit cap4096` | credit 上限 4096 | ALL PASS（15:37:08） | `p7_cap4096.log` |
+| 7 | `p7_credit cap8192` | credit 上限 8192 | ALL PASS（16:12:39） | `p7_cap8192.log` |
+| 8 | `p7_credit loss7` (`CR_LOSS=7`) | credit 丢包 | ALL PASS（16:48:37） | `p7_loss7.log` |
+| 9 | `p7_credit silent20` (`CR_SILENT=20000`) | credit 静默 | ALL PASS（17:31:06） | `p7_silent20.log` |
+| 10 | `p6_e2e` | 板 A 发送器 → GMII → 板 B 全链路 | ALL PASS（18:19:41） | `p6_e2e_20261206_173109` |
+| 11 | `bboard_key` | KEY-only 合成流金标 | ALL PASS（18:31:51） | `bboard_key_20261206_181941` |
+| 12 | `bboard_sys` | B 板 SYS 集成（真实 720p 5 帧） | ALL PASS（18:44:00） | `bboard_sys_20261206_183153` |
+| 13 | `bboard_sys_eth` | UDP 码流 → 解码/渲染/扫描 → HDMI AXIS | ALL PASS（19:03:12） | `bboard_sys_eth_20261206_184403` |
+| 14 | `eth_stress` | 线速灌包吞吐压力 | ALL PASS（19:11:02） | `eth_stress_20261206_190313` |
+| 15 | `eth_rx` | 以太网入口独立验收 | ALL PASS（19:11:50） | `eth_rx_20261206_191102` |
+| 16 | 负对照 `a_soak_bad` | KEY 索引区坏 1 bit，必须 FAIL | **FAIL 如预期**：`golden=24 igold=3`，其余门禁全 OK | `a_soak_bad_20261206_191150` |
+| 17 | 负对照 `a_loop_gapneg` | 段间静默 0.4 ms < 0.5 ms 看门狗，B 不得重同步 | **FAIL 如预期**：`hdr_ok=1(want 2) rst=0(want 1) commit=2(want 3) dec_frames=3(want 4) golden=303500` | `a_loop_gapneg_20261206_193021` |
+
+链 4 结论：`=== P7G2A CHAIN DONE Sun Dec 6 20:50:31 2026 ===`，15 项正向全 PASS、
+2 项负对照按预期 FAIL，链脚本按设计走完全程（未触发 ABORT）。
 
 更早的 `out/sim/p7g2a_reg_chain_171739_prefix.log` 是只门控 `stream_ready` 的坏版本，
 a_soak_10 在 f2 FAIL 后链即中止，留作 §3.3 的记录。
@@ -430,9 +451,14 @@ a_soak_10 在 f2 FAIL 后链即中止，留作 §3.3 的记录。
 
 ## 5. 待补与边界
 
-- 720p 30×2 长稳：**未修复 RTL 在 f7 金标错位，已定性为 RTL 帧边界问题并修复**
-  （§3.2/§3.3）。修复后干净 10 帧 `a_soak_10` ALL PASS（§3.3）；**30×2 尚未用
-  修复后 RTL 重跑**，待回归链（§3.6）通过后再决定——在那之前 30×2 不算通过。
+- **本轮结论（P7-g2a）**：f7 错位 = B 侧 `yx_vp_ixbuf`/`yx_vp_ixdec` 的帧边界
+  RTL 缺陷，已修（§3.3）；金标/TB 侧排除（§3.4）。修复后：
+  - `a_soak_10` 到 f9 **ALL PASS ×2**（`golden=0 igold=0 drop=0 cperr=0 hdrerr=0`）；
+  - 回归链 4 **15 项正向全 PASS + 2 项负对照按预期 FAIL**（§3.6）。
+- 720p 30×2 长稳：**仍未用修复后 RTL 跑完整 60 帧**。原 30×2 在 f7 失败（§3.2），
+  修复后只跑了同源的 10 帧与 3×2 子集；30×2 全量需要约 120–150M 拍（按实测
+  ~3.2k 拍/秒约 11–13 小时）且 GMAX64 的 vvp 常驻内存 ~2.8 GB（此前在 t=4.5M/15M
+  两次因内存终止）。在跑它之前，30×2 **不算通过**。
 - 负对照：GAP 不足与坏字节两条已排进回归链末尾（§3.5/§3.6）；若负对照 PASS
   （即未按预期失败），本轮判据无效，按用户要求不计入。
 - 三段 2→3→1、三圈循环、DEGRADED 切段等 soak 用例（CASE=1–5/7）：它们的
@@ -475,6 +501,10 @@ a_soak_10 在 f2 FAIL 后链即中止，留作 §3.3 的记录。
   “字节到达”计时而不是按 skid 消费计时，不受该反压影响。
 - B 侧修复已实施（仅 `frame_done`/帧头路径，未动合并流）：`yx_vp_ixbuf.v`
   `pend_fd` 缓存 + `yx_vp_ixdec.v` `S_HDR0` 的 `ix_rdy` 门控（`stream_ready` 与
-  FSM `get` 同条件）。按 P7-g2a 要求回归：a_soak_10（已 PASS）、720p 3×2、
-  p7_credit 六档、B 六入口、负对照两项（`p7g2a_reg_chain.sh`，§3.6）。
-  30×2 在上述回归通过前不重跑。
+  FSM `get` 同条件）。按 P7-g2a 要求回归：a_soak_10（PASS×2）、720p 3×2（PASS）、
+  p7_credit 六档（全 PASS）、B 六入口（全 PASS）、负对照两项（按预期 FAIL）
+  ——`p7g2a_reg_chain.sh` 链 4 走完全程（§3.6）。
+- 未做（按用户约束）：bitgen、烧录、B 板约束/IO/ADC 改动；30×2 在回归通过后
+  由用户决定是否重跑。**
+- B 侧新组合路径时序未复核：`ix_rdy`（ixbuf → ixdec `S_HDR0`/`stream_ready`）是
+  新增的组合使能路径，需在下次 TD 综合时看 clk100 域是否仍满足。
