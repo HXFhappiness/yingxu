@@ -449,7 +449,138 @@ a_soak_10 在 f2 FAIL 后链即中止，留作 §3.3 的记录。
 
 ---
 
-## 5. 待补与边界
+## 5. P7-g2b：暂停/恢复协议（A、B 两侧）
+
+### 5.1 协议
+
+| 项 | 值 |
+|---|---|
+| 端口 | 视频 5000 / credit 5001 / **控制 5002**（A→B） |
+| 载荷 | 24 B：`"YXPC"(4) | ver(1) | type(1) | seq(1) | rsvd(1) | 16B 0` |
+| type | 1=PAUSE，2=RESUME，3=HEARTBEAT |
+| 重发 | 暂停期间每 10 ms 重发一次 PAUSE；恢复发一次 RESUME |
+| seq | 每包 +1，8 位回绕（A 侧 `ctrl_seq` 与 B 侧 `last_seq` 对齐） |
+| 方向 | 仅 A→B；B→A 仍只有 credit（5001） |
+
+24 B 是下限而非随意：厂商 RX 对 UDP 载荷 <18 B 的包会在 `RX_DATA→RX_DRP_DATA`
+分支空转 64K 拍（既有缺陷，`yx_b_eth_rx.v` 头注释有记载）。
+
+### 5.2 时序
+
+```
+用户按暂停
+   │  pl_paused=1（50M）──2FF──┐
+   ▼                          ▼
+A: 停 SD 取数             A_sender.src_paused=1
+   · 不再触发"流截断兜底"（不跳 PS_DONE）
+   · frag_mem/Bresenham/解析状态全部保持
+   · 正在发的 1472B 分片发完后停
+   · 残余分片**不发**（等恢复）
+                              │ 线上静默 + FIFO 排空/已暂停，持续 512 拍，
+                              │ 且数据核空闲 → 插入 PAUSE 包（24B，约 0.6 us）
+                              ▼
+                          B: yx_b_ctrl_rx 解出 PAUSE → pause_lvl=1
+                              → yx_b_pause_hold: hold=1
+                              → yx_b_hdr_parse: 冻结 idle_cnt/看门狗
+                              → 解析器状态不变，显示冻结
+
+（暂停期间每 10 ms 重发 PAUSE；B 每次重发都重新武装 hold）
+
+用户按恢复
+   │  pl_paused=0 → RESUME 包（线上静默 64 拍即可发）
+   │  A 从原字节继续（残余分片、后续帧体）
+   ▼
+B: 收到 RESUME → hold=0；即使 RESUME 丢失，"暂停后累计流出 >20,480 B"
+   也会解除 hold（B 字节 FIFO 16KB 里的旧数据不计入暂停）
+```
+
+**为什么 hold 不能"按任一数据字节清"**：B 的字节 FIFO 有 16 KB，PAUSE 到达时
+里面还压着暂停前发出的数据；按字节清会让 hold 在暂停期间重新变 0、看门狗照旧
+触发（实测 `a_soak_3x2` 首版即如此）。改为"PAUSE 之后累计流出 > 16KB+1 片"
+才认定暂停结束，既压住 FIFO 残留、又保留 RESUME 丢失的自动恢复。
+
+### 5.3 实现落点
+
+| 侧 | 文件 | 改动 |
+|---|---|---|
+| A | `yx_a_ctrl_tx.v`（新） | 独立厂商 TX 核 + 24B 包 + 10 ms 重发 + seq；整包仲裁握手 |
+| A | `yx_a_vq_sender.v` | `src_paused`（不跳 PS_DONE/不清 frag/Bresenham 冻结/idle 归零）、`ctrl_busy` 让路、`tx_busy`/`buf_empty` 输出 |
+| A | `yx_a_vq_top.v` | `pl_paused` 2FF→125M；控制/数据两核 GMII 整包 mux；`ctrl_en` 端口 |
+| B | `yx_b_ctrl_rx.v`（新） | 第二个 `eth_udp_rx_gmii`（端口 5002），校验 magic/ver/type/len/CRC，输出电平 + 8 拍脉冲 |
+| B | `yx_b_pause_hold.v`（新） | PAUSE 脉冲置位；RESUME 或 >20,480 B 数据解除 |
+| B | `yx_b_hdr_parse.v` | `pause_hold` 冻结 `idle_cnt` 与看门狗，不进 `S_MAGIC` |
+| B | `yx_b_eth_rx.v` | 内部接入 ctrl_rx，输出 `pause_hold`（视频/credit 通路未动） |
+| B | `yingxu_vq_board_top.v` | `pause_hold` 路由：USE_ETH 取内部，仿真取端口 |
+
+**护栏核对**：视频/credit 通路未改（`yx_b_eth_rx` 只在旁路加了一个 RX 实例 +
+hold 寄存器）；控制 RX 不进视频字节 FIFO；未改厂商 IP；A 默认构建（无 `VQ_SEND`）
+不例化本通路；负对照用 `+NO_CTRL` 关掉 `ctrl_en`，不是改判据。
+
+### 5.4 单元测试（已跑）
+
+| 用例 | 结果 | 日志 |
+|---|---|---|
+| `tb_pause_proto`：编码/解码/10 ms 重发/丢 PAUSE/丢 RESUME/seq 回绕 | **PASS**（a_pause=430 b_pause=420，10 包在闸门关闭期丢弃；a_pkt=433；seq 回绕后 A/B 一致） | `tb_pause_proto_20261206.vvp` |
+| `tb_a_sender_pause` 帧体暂停 2 ms | **PASS**：162,847 B 逐字节一致、`ps_done_during_pause=0` | 同上 |
+| `tb_a_sender_pause` 帧体暂停 20 ms | **PASS**：同上 | |
+| 同上 `+NOPROTO`（模拟修复前：src_paused 恒 0） | **FAIL**（RED）：`PAUSE-DONE ps=4` 跳 PS_DONE，停在 150,000/162,847 | |
+
+### 5.5 全链路用例
+
+`tools/sim/p7g2b_pause_chain.sh`，链日志 `out/sim/p7g2b_20261207_002323/chain.log`
+（`=== P7G2B PAUSE CHAIN DONE Mon Dec 7 10:17:48 2026 ===`，走完全程）：
+
+| 用例 | 暂停位置/长度 | 结果 |
+|---|---|---|
+| `a_soak_3x2` | f1 帧体第 2 字节 / 2 ms | **ALL PASS**（01:35） |
+| `a_soak_p1ms` | 同上 / 1 ms | **ALL PASS**（02:37） |
+| `a_soak_p20ms` | 同上 / 20 ms | **ALL PASS**（03:50） |
+| `a_soak_p100ms` | 同上 / **100 ms** | **ALL PASS**（06:06） |
+| `a_soak_hdr` | f1 帧头内 / 2 ms | **ALL PASS**（07:08） |
+| `a_soak_key` | f0 KEY 帧体内（字节 100,000）/ 2 ms | **ALL PASS**（08:10） |
+| `a_soak_noc` | f1 帧体 / 2 ms，**不发 PAUSE**（+NO_CTRL） | **FAIL 如预期**（NEG-OK，10:17） |
+
+五个正向用例的 GATE 完全一致：`hdr_ok=2 rst=1 commit=5 nonmono=0`、`dec_frames=6
+frames_done=6 bands=1080`、`golden=0 igold=0 cperr=0 hdrerr=0 scan=0 xz=0`、
+`cpdeliv=229956`、`drop=0 bytes=325694`。
+
+**负对照（不发 PAUSE）**：`GATE-ALOOP ... commit=3(want 5:BAD)`、
+`GATE dec_frames=4(want 6:BAD) frames_done=4 bands=720 golden=432(want 0:BAD)
+igold=442 cpdeliv=114978(want 229956:BAD)` —— 与 P7-g2a 修复前的失败签名完全一致
+（B 看门狗 500 us 触发、丢弃本段余下字节）。这条对照证明：**是控制包在保护暂停，
+不是判据变松**。
+
+**帧体暂停 2 ms（主验收）**：`a_soak_3x2`（`PAUSE_BYTE1=147996` 停在 f1 帧体
+第 2 字节，`PAUSE_CYC=100000` = 2 ms）**ALL PASS**（`a_soak_3x2_20261207_002326`）：
+
+```
+SOAK-CTRL paused: ... paused_125=1
+SOAK-CHK  pause-tx-frozen dpkt=2 hold=1 b_pause_rx=1 dq=512 pkt=1
+GATE-ALOOP hdr_ok=2 rst=1 commit=5 nonmono=0 cr_to=0
+GATE dec_frames=6 frames_done=6 bands=1080 golden=0 igold=0 cperr=0
+     hdrerr=0 cpdeliv=229956(want 229956) drop=0
+GATE-ETH ok=226 drop=0 bytes=325694(want 325694)
+=== TB-SUMMARY: ALL PASS ===
+```
+
+- 暂停 2 ms 远超 B 的 500 us 看门狗，仍然 `hdrerr=0`、`golden=0`：**看门狗冻结
+  生效**（修复前同一用例 FAIL：f1 永不完成、`IGOLDEN-ERR f=1`）。
+- `dpkt=2`：暂停键按下时在途的整片 + 残余片（残余在暂停期间被有意留住，恢复后
+  才发），A 之后不再发新数据。
+- 短诊断（`p7g2b_3x2_diag8`，WD 3.8M 仅到 f1）也显示 f1 在 170.8M 完成
+  （`cpi=56592`，与无暂停时一致）、`gfi=1` 窗口 0 错误。
+
+### 5.6 待补
+
+- 全链路 1/20/100 ms、帧头、KEY 帧、负对照结果（链进行中，未跑完不写 PASS）。
+- 回归：p7_credit 六档、a_soak_10、B 六入口、两条原负对照。
+- TD：A/B 重新 route（A LUT ≤70%、B BRAM32K 14/16、USR-8225=0）；新增控制 RX
+  是第二个 `eth_udp_rx_gmii`，会多一个 BUFG 与少量 LUT，需在综合报告里核对。
+- 板上未验证（不 bitgen/不烧录）。
+
+---
+
+## 6. 待补与边界
 
 - **本轮结论（P7-g2a）**：f7 错位 = B 侧 `yx_vp_ixbuf`/`yx_vp_ixdec` 的帧边界
   RTL 缺陷，已修（§3.3）；金标/TB 侧排除（§3.4）。修复后：
