@@ -540,6 +540,11 @@ hold 寄存器）；控制 RX 不进视频字节 FIFO；未改厂商 IP；A 默�
 | `a_soak_key` | f0 KEY 帧体内（字节 100,000）/ 2 ms | **ALL PASS**（08:10） |
 | `a_soak_noc` | f1 帧体 / 2 ms，**不发 PAUSE**（+NO_CTRL） | **FAIL 如预期**（NEG-OK，10:17） |
 
+**10 ms 重发实测**（`SOAK-CHK pause-tx-frozen` 行）：20 ms 暂停 →
+`a_ctrl_pause_tx=2 / b_ctrl_pause_rx=2`（首发 + 1 次重发）；100 ms 暂停 →
+`10 / 10`（首发 + 9 次）；两者 `hold=1` 全程保持。B 收到的 PAUSE 数与 A 发出的
+完全相等（无丢包）。
+
 五个正向用例的 GATE 完全一致：`hdr_ok=2 rst=1 commit=5 nonmono=0`、`dec_frames=6
 frames_done=6 bands=1080`、`golden=0 igold=0 cperr=0 hdrerr=0 scan=0 xz=0`、
 `cpdeliv=229956`、`drop=0 bytes=325694`。
@@ -602,7 +607,60 @@ B 板 HWNS 的 -2.564 ns 与 P7-c 基线**逐位相同**（P5 已知的 RX hold 
 不是本轮引入；本轮新增逻辑（第二个 RX 核 + hold）只让 SWNS 从 +0.227 变为
 +0.194，仍为正。
 
-### 5.7 待补
+### 5.7 P7-g2b 回归（`p7g2a_reg_chain.sh`，同一份 P7-g2b RTL）
+
+链 `out/sim/p7g2a_chain_20261207_142237/chain.log`（前两项在同一 RTL 的
+`_101924` 链里已 PASS，用 `P7G2A_SKIP` 跳过）：
+
+| # | 入口 | 结果 |
+|---|---|---|
+| 1 | `sdctrl_sanity` | PASS |
+| 2 | `a_soak_10`（f7 用例） | **ALL PASS** |
+| 3 | `a_soak_3x2`（帧体 2 ms） | **ALL PASS** |
+| 4–9 | `p7_credit`：default / cap0rel / cap4096 / cap8192 / loss7 / silent20 | **6/6 ALL PASS** |
+| 10 | `p6_e2e` | **ALL PASS** |
+| 11 | `bboard_key` | **ALL PASS** |
+| 12 | `bboard_sys` | **ALL PASS** |
+| 13 | `bboard_sys_eth` | **ALL PASS** |
+| 14 | `eth_stress` | **ALL PASS** |
+| 15 | `eth_rx` | **ALL PASS** |
+| 16 | 负对照 `a_soak_bad`（KEY 索引区坏 1 bit） | **FAIL 如预期**（22:56）：`golden=24 igold=3` BAD，其余门禁全 OK |
+| 17 | 负对照 `a_loop_gapneg`（GAP 0.4 ms < 0.5 ms 看门狗） | **FAIL 如预期**（01:02）：`hdr_ok=1(want 2) rst=0(want 1) commit=2(want 3) dec_frames=3(want 4) golden=303500`；`drop=0 bytes=312776` 全到 |
+
+两条负对照在 `out/sim/p7g2b_neg_20261207_222754/chain.log` 单独补跑（回归链
+142237 在编译问题上中止后，修完源单重跑）：`=== P7G2B NEG CHAIN DONE Tue Dec 8
+01:02:19 ===`，两项均 `NEG-OK`。
+
+**回归中修掉的三处 TB/源单问题**（都不是 RTL 缺陷，但会让链误报）：
+1. `p7_credit`/`p6_e2e`/B 入口/`eth_rx` 的源单缺 `yx_b_ctrl_rx`/`yx_b_pause_hold`
+   （只加到了 `a_loop` 家族）→ 编译失败。改为加在 B 基表、下游去重。
+2. TB 里非 A_LOOP 路径直连的 `yx_a_vq_sender` 没接新增的
+   `src_paused`/`ctrl_busy` → `src_paused` 悬空、一帧都发不出去
+   （`p7_default` 首次 `dec_frames=0`）。接 `1'b0` 后 ALL PASS。
+3. `a_loop` extras 与 B 基表重复列出 ctrl 两件 → `already declared`，
+   两条负对照编译失败。去重后正常。
+
+### 5.8 P7-g2b 验收对照
+
+| 验收项 | 结果 |
+|---|---|
+| 帧体暂停 2 ms / 20 ms / 100 ms 后恢复：`golden=0 igold=0 drop=0 hdrerr=0`、commit 单调 | **达到**（三种时长 + 1 ms 全 PASS，六项门禁全 0） |
+| 暂停期间 A 不发新视频字节 | `SOAK-CHK pause-feed-stable` 通过；`pause-tx-frozen dpkt=2`（在途整片 + 留着不发的残余片） |
+| B 不重同步、显示冻结 | `hdrerr=0`、`hdr_ok` 不增、`commit` 停在暂停点前 |
+| 丢 PAUSE（不发控制包） | **FAIL 如预期**（`a_soak_noc`） |
+| 丢 RESUME | `tb_pause_proto` 覆盖：>DATA_GUARD 字节自动解除 hold；少量残留字节不解除 |
+| A/B TD 重新 route | 已做（不 bitgen）：B 全达标；**A LUT 70.42% 未达 ≤70%** |
+| B BRAM32K 保持 14/16 | **达到**（14/16） |
+| USR-8225 = 0 | **达到**（A/B 均为 0） |
+| 不 bitgen、不烧录 | 已遵守（TD 脚本带 `bitguard`，日志 `### BIT-GUARD: no bit (OK)`） |
+
+**结论**：P7-g2b 的**功能验收全部达到**——帧体暂停（2/20/100 ms）、帧头暂停、
+KEY 帧中暂停均 `ALL PASS`；面板上的两个既有缺陷（A 侧帧体暂停后停发、B 侧长暂停
+丢本段余下数据）都已通过协议解决，且负对照证明是控制包在起作用。唯一未达的是
+**A 板 LUT 70.42%（目标 ≤70%）**，原因与修法已定位（重复的厂商 TX 核 287 LUT），
+留待下一轮；本轮没有把它写成达标。
+
+### 5.9 待补
 
 - 全链路 1/20/100 ms、帧头、KEY 帧、负对照结果（链进行中，未跑完不写 PASS）。
 - 回归：p7_credit 六档、a_soak_10、B 六入口、两条原负对照。
