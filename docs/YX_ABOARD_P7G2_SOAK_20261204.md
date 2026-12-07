@@ -570,12 +570,45 @@ GATE-ETH ok=226 drop=0 bytes=325694(want 325694)
 - 短诊断（`p7g2b_3x2_diag8`，WD 3.8M 仅到 f1）也显示 f1 在 170.8M 完成
   （`cpi=56592`，与无暂停时一致）、`gfi=1` 窗口 0 错误。
 
-### 5.6 待补
+### 5.6 TD 重新 route（不 bitgen/不烧录）
+
+脚本：A `out/atd/a_g2b_pr.tcl`（`-top hardware_test`，`VQ_SEND`，含新增
+`yx_a_ctrl_tx.v`）；B `out/p5td/p7b_pr.tcl`（`-top yingxu_vq_board_b`，`EMIT_HDMI
+USE_ETH CREDIT_TX`，含新增 `yx_b_ctrl_rx.v`/`yx_b_pause_hold.v`）。日志
+`out/atd_g2b/td_a.log`、`out/p5td_g2b/td_b.log`，报告 `area_g2b.rpt`/`timing_g2b.rpt`。
+
+| 项 | A 板 | A 基线（P7-f pr23） | B 板 | B 基线（P7-c） |
+|---|---|---|---|---|
+| LUT | **13,803 / 19,600 = 70.42%** | 13,277 / 67.74% | 5,463 / 27.87% | 4,868 / 24.84% |
+| REG | 7,115 | 6,873 | 4,094 | — |
+| bram32k | 4 / 16 | 4 / 16 | **14 / 16** | 14 / 16 |
+| IO | 124 | 124 | 25 | 25 |
+| SWNS | **+0.170 ns** | +0.222 | **+0.194 ns** | +0.227 |
+| HWNS | **+0.022 ns** | +0.086 | **-2.564 ns** | **-2.564**（逐位相同） |
+| USR-8225 | **0** | 0 | **0** | 0 |
+
+**A 板 LUT 70.42% 未达 ≤70% 目标（超 0.42 点，约 83 个 LUT）。** 增量来源已定位
+（`area_g2b.rpt` 层次报告）：`u_vq` 从 3,674 → 4,077 LUT，其中
+`u_ctrl_tx` = 404 LUT，而它内部 **第二个 `eth_udp_tx_gmii` 就占 287 LUT**
+（`u_ctrl_tx/u_tx`）。原因是控制包复用了厂商 TX 核（含 IP 校验和与 CRC32），
+而数据通路已经有一个同样的核。
+
+可选修法（下一轮，不在本轮实施）：把 `eth_udp_tx_gmii` 提到 `yx_a_vq_top` 共用，
+数据/控制两路只 mux 参数与 payload，省掉整套重复 MAC，预计回到 68~69%。
+本轮不做的理由：改的是数据通路的起包握手，会让已通过的 15 项回归与 7 项暂停
+用例全部失效、需重跑约 15 小时；记录为待办而不是假装达标。
+
+B 板 HWNS 的 -2.564 ns 与 P7-c 基线**逐位相同**（P5 已知的 RX hold 10 端点），
+不是本轮引入；本轮新增逻辑（第二个 RX 核 + hold）只让 SWNS 从 +0.227 变为
++0.194，仍为正。
+
+### 5.7 待补
 
 - 全链路 1/20/100 ms、帧头、KEY 帧、负对照结果（链进行中，未跑完不写 PASS）。
 - 回归：p7_credit 六档、a_soak_10、B 六入口、两条原负对照。
-- TD：A/B 重新 route（A LUT ≤70%、B BRAM32K 14/16、USR-8225=0）；新增控制 RX
-  是第二个 `eth_udp_rx_gmii`，会多一个 BUFG 与少量 LUT，需在综合报告里核对。
+- TD 已完成（§5.6）：B 全部达标；**A LUT 70.42% 未达 ≤70%**，增量就是
+  `u_ctrl_tx` 里重复的厂商 TX 核（287 LUT），修法（共用 MAC）留待下一轮。
+- 回归链（p7 六档 / a_soak_10 / a_soak_3x2 / B 六入口 / 两原负对照）进行中。
 - 板上未验证（不 bitgen/不烧录）。
 
 ---

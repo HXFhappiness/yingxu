@@ -1089,7 +1089,10 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
         .phy_cfg_skip (vq_phy_cfg_skip),
         .phy_rxcr_r   (vq_phy_rxcr),
         .dbg_gmii_txd (),
-        .dbg_gmii_txen()
+        .dbg_gmii_txen(),
+        .ctrl_en      (1'b1),          // P7-g2b: pause/resume control always on
+        .dbg_ctrl_pkt_cnt  (),
+        .dbg_ctrl_pause_cnt()
     );
 
     yx_a_menu u_vqmenu (

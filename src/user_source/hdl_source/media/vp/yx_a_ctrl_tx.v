@@ -230,7 +230,7 @@ module yx_a_ctrl_tx #(
                 ctrl_pkt_cnt <= ctrl_pkt_cnt + 16'd1;
                 ctrl_seq     <= send_seq;
                 pkt_seq      <= pkt_seq + 8'd1;
-                rep_cnt      <= 24'd0;
+                // rep_cnt 的复位在 pending 块里做（单驱动；TD 的 HDL-8007 会查多驱动）
                 if (send_type == T_PAUSE)  pause_tx_cnt  <= pause_tx_cnt + 16'd1;
                 if (send_type == T_RESUME) resume_tx_cnt <= resume_tx_cnt + 16'd1;
             end
