@@ -113,6 +113,11 @@ $Entries['bboard_sys'] = @{
         "$VP\yx_vp_ixbuf.v",
         "$VP\yx_vp_ixdec.v",
         "$VP\yx_b_hdr_parse.v",
+        "$VP\yx_b_ctrl_rx.v",
+        "$VP\yx_b_pause_hold.v",
+        'src\eth_udp_rx_gmii.v',
+        'src\ip_checksum.v',
+        'src\crc32_d8.v',
         "$VP\yx_b_ix_seq_wr.v",
         "$VP\yx_b_ix_fetch.v",
         "$VP\yx_b_scanout.v",
@@ -164,6 +169,8 @@ $Entries['eth_rx'] = @{
     Sources  = @(
         'tb\tb_eth_rx.v',
         "$VP\yx_b_eth_rx.v",
+        "$VP\yx_b_ctrl_rx.v",
+        "$VP\yx_b_pause_hold.v",
         'src\eth_udp_rx_gmii.v',
         'src\ip_checksum.v',
         'src\crc32_d8.v',
@@ -186,9 +193,6 @@ $Entries['bboard_sys_eth'] = @{
     PlusArgs = @('+STREAM=out\vp_720_5f.yxv2', '+WD=16000000')
     Sources  = $Entries['bboard_sys'].Sources + @(
         "$VP\yx_b_eth_rx.v",
-        'src\eth_udp_rx_gmii.v',
-        'src\ip_checksum.v',
-        'src\crc32_d8.v',
         'src\rgmii_to_gmii.v',
         # 注：BUFG_0.v 已在 bboard_sys 源单里（P5 给 RXC 加 BUFG 用），此处不再重复
         #     —— 重复会让 iverilog 报 "BUFG_0 has already been declared"。
