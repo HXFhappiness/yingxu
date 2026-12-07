@@ -235,6 +235,10 @@ module tb_yxvp_bboard;
         .src_valid    (a_src_valid),
         .src_data     (a_src_data),
         .src_ready    (a_src_ready),
+        .src_paused   (1'b0),        // P7-g2b：本路径不用暂停控制（无 A 顶层）
+        .ctrl_busy    (1'b0),
+        .tx_busy      (),
+        .buf_empty    (),
         .gmii_tx_clk  (a_gmii_tx_clk),
         .gmii_txd     (a_gmii_txd),
         .gmii_txen    (a_gmii_txen),
