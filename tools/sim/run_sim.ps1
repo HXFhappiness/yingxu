@@ -299,9 +299,7 @@ $Entries['a_loop'] = @{
         "$VP\yx_a_afifo.v",
         "$VP\yx_a_vqdir.v",
         "$VP\yx_a_vq_player.v",
-        "$VP\yx_a_ctrl_tx.v",
-        "$VP\yx_b_ctrl_rx.v",
-        "$VP\yx_b_pause_hold.v"
+        "$VP\yx_a_ctrl_tx.v"
     )
 }
 
