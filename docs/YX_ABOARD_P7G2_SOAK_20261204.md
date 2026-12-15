@@ -730,3 +730,48 @@ KEY 帧中暂停均 `ALL PASS`；面板上的两个既有缺陷（A 侧帧体暂
   由用户决定是否重跑。**
 - B 侧新组合路径时序未复核：`ix_rdy`（ixbuf → ixdec `S_HDR0`/`stream_ready`）是
   新增的组合使能路径，需在下次 TD 综合时看 clk100 域是否仍满足。
+
+### 5.10 P7-g2b 收口记录（2026-12-15）
+
+**提交号**：`a8ddfa2` `fix(build): 补齐 P7-g2b 控制源单并修复 USE_ETH 端口逗号`
+（5 个文件：`yingxu_vq_board_top.v` 的 `pause_hold` 前置逗号写法；`a_vq_route.tcl`
+补 `yx_a_ctrl_tx.v`；`p7c_analyze.tcl` / `p7c_route.tcl` 补 `yx_b_ctrl_rx.v` +
+`yx_b_pause_hold.v`；`a_base_route.tcl` / `a_vq_route.tcl` / `p7c_route.tcl` 加
+`ANALYZE_ONLY` 早退）。工程源列表 `AC601_B_VQ_p5_Runs/{syn_1,phy_1}` 同步补入两个
+B 控制模块（该目录被 `.gitignore` 的 `*_Runs/` 忽略，不入库）。
+
+**A/B ANALYZE_ONLY（本轮实跑；仓库内脚本，不 route、不出 bit）**
+
+| 构建 | 脚本 | 日志 | 结果 |
+|---|---|---|---|
+| A 默认（无 `VQ_SEND`） | `tools/td/a_base_route.tcl` | `out/atd_close_20261215/01_a_default_analyze.log` | `### ANALYZE-ONLY DONE`；`elaborate -top hardware_test` OK；源单内**无任何 `media/vp/` 模块**（VQ 段整体在 `ifdef VQ_SEND` 内，默认构建行为不变） |
+| A VQ | `tools/td/a_vq_route.tcl` | `out/atd_close_20261215/02_a_vq_analyze.log` | `### ANALYZE-ONLY DONE`；`elaborate -top hardware_test` OK；`yx_a_ctrl_tx.v` 参与 analyze |
+| B（route 脚本 + ANALYZE_ONLY） | `tools/td/p7c_route.tcl` | `out/p5td_close_20261215/03_b_route_analyze.log` | `### ANALYZE-ONLY DONE`；`elaborate -top yingxu_vq_board_b` OK；`yx_b_ctrl_rx.v`、`yx_b_pause_hold.v` 参与 analyze+elaborate |
+| B（纯 analyze 脚本） | `tools/td/p7c_analyze.tcl` | `out/p5td_close_20261215/04_b_analyze_tcl.log` | `### ANALYSIS DONE`（该脚本本身无 route 步骤，故沿用其原始终止行）；`elaborate -top yingxu_vq_board_b` OK；两模块参与 |
+
+四份日志均无 `HDL-8007`、无 `PRJ-8806`、无 `ERROR`。warning 全为既有类别
+（`sd_write_addr` 位宽不符、HDMI 核端口位宽、`psg` 悬空网、`$display` 综合忽略、
+`yx_vp_band` 隐式声明等），与暂停控制通路无关。
+
+**4 个关键单测（本轮实跑；日志 `out/sim_close_20261215/`）**
+
+| 用例 | 结果 |
+|---|---|
+| `tb_pause_proto`（PAUSE/RESUME、重发、丢 PAUSE、丢 RESUME、seq 回绕） | **PASS** `a_pause=430 b_pause=420 a_pkt=433 b_resume=2 seq=176` |
+| `tb_a_sender_pause` 帧体暂停 2 ms | **PASS** `rx_idx=162847/162847 errs=0 badpkt=0 ps_done_during_pause=0` |
+| `tb_a_sender_pause` 帧体暂停 20 ms | **PASS** 同上（暂停 2,500,000 拍） |
+| 同上 `+NOPROTO`（模拟修复前 `src_paused` 恒 0） | **FAIL 如预期**：`PAUSE-DONE ps=4`、`RX STALLED at 150000/162847`、`ps_done_during_pause=245904` |
+| `tb_ixbuf_ch0`（f7 帧边界） | **PASS** |
+| `tb_ixdec_ixbuf`（帧头背压 + 挂起帧 done 归属） | **PASS** |
+
+**未重跑的部分（引用既有证据，不是本轮结果）**：功能长链仍引用 `c7013f3`
+（P7-g2b）的既有日志——15 项正向 PASS（`out/sim/p7g2a_chain_20261207_142237/chain.log`
+12 项 + `out/sim/p7g2a_chain_20261207_101924/chain.log` 3 项）、2 项负对照按预期
+FAIL（`out/sim/p7g2b_neg_20261207_222754/chain.log`，`a_soak_bad`/`a_loop_gapneg`
+两项 `NEG-OK`）、暂停 1/2/20/100 ms 与帧头/KEY 帧用例 PASS
+（`out/sim/p7g2b_20261207_002323/chain.log`，含 `a_soak_noc` 负对照 FAIL）。
+**本轮未重跑长链；30×2 60 帧长稳仍未跑、未通过；未 bitgen、未烧录。**
+
+**main 合并状态**：`p7g2b-pause-proto` 已推送（`c7013f3..a8ddfa2`）；
+`git merge --ff-only p7g2b-pause-proto` 已把 `main` 从 `e629f6e` 快进到 `a8ddfa2`；
+`p7g2a-f7-frame-boundary`（`4abe6d3`）仍是 main 的祖先。合并后未重跑长链。
