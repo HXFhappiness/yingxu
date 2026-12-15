@@ -35,6 +35,7 @@ set srcs [list \
     $vp/yx_vp_ixdec.v $vp/yx_vp_ixbuf.v $vp/yx_vp_band.v \
     $vp/yx_b_hdr_parse.v $vp/yx_b_ix_seq_wr.v $vp/yx_b_ix_fetch.v \
     $vp/yx_b_scanout.v $vp/yx_b_scanout_play.v $vp/yx_b_eth_rx.v \
+    $vp/yx_b_ctrl_rx.v $vp/yx_b_pause_hold.v \
     $vp/yx_b_mdio.v $vp/yx_b_phy_init.v \
     $root/src/eth_udp_rx_gmii.v $root/src/eth_udp_tx_gmii.v $root/src/ip_checksum.v $root/src/crc32_d8.v $root/src/rgmii_to_gmii.v \
     $hdl/video_source_test.v $hdl/hdmi_phy_warpper.v $hdl/lane_lvds_10_1.v \
@@ -53,6 +54,10 @@ step read      { foreach f $srcs { analyze -file $f -define "EMIT_HDMI USE_ETH C
 step elaborate { elaborate -top yingxu_vq_board_b }
 step adc       { read_adc $root/IO_b.adc }
 step sdc       { read_sdc $root/timing_b.sdc ; read_sdc $root/timing_b_credit.sdc }
+if {[info exists ::env(ANALYZE_ONLY)] && $::env(ANALYZE_ONLY) eq "1"} {
+    puts "### ANALYZE-ONLY DONE"
+    exit
+}
 step opt_rtl   { optimize_rtl }
 step opt_gate  { optimize_gate }
 step place     { place }

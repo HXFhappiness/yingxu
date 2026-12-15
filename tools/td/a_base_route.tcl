@@ -74,6 +74,10 @@ step read      { foreach f $srcs { analyze -file $f } }
 step elaborate { elaborate -top hardware_test }
 step adc       { read_adc $root/IO.adc }
 step sdc       { read_sdc $root/timing.sdc }
+if {[info exists ::env(ANALYZE_ONLY)] && $::env(ANALYZE_ONLY) eq "1"} {
+    puts "### ANALYZE-ONLY DONE"
+    exit
+}
 step opt_rtl   { optimize_rtl }
 step opt_gate  { optimize_gate }
 step place     { place }

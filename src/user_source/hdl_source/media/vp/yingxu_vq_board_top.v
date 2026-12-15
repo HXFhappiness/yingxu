@@ -117,13 +117,15 @@ module yingxu_vq_board_top #(
     output wire [1:0]  DRAM_CS_N,
     output wire        DRAM_CKE, DRAM_RAS_N, DRAM_CAS_N, DRAM_WE_N,
     output wire [3:0]  DRAM_DQM,
-    output wire        DRAM_CLK,
+    output wire        DRAM_CLK
 
     // ---- P7-g2b：暂停/恢复控制通道 ----
-    //   USE_ETH（板级）构建：忽略本端口，pause_hold 来自内部 yx_b_eth_rx。
+    //   USE_ETH（板级）构建：端口不存在，pause_hold 来自内部 yx_b_eth_rx。
     //   仿真构建（默认）：TB 从 yx_b_eth_rx 的 pause_hold 观测口注入。
+    //   ★ 逗号写在 `ifndef 里面（前置逗号），否则板级构建会在 ')' 前留悬空逗号
+    //     —— TD 的 HDL-8007 会直接判语法错。
 `ifndef USE_ETH
-    input  wire        pause_hold
+    , input  wire      pause_hold
 `endif
 );
     localparam BH       = H/4;             // 180

@@ -75,6 +75,7 @@ set srcs [list \
     $root/src/user_source/hdl_source/media/vp/yx_a_key_ctrl.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_menu.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_vq_sender.v \
+    $root/src/user_source/hdl_source/media/vp/yx_a_ctrl_tx.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_credit_rx.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_credit_cdc.v \
     $root/src/user_source/hdl_source/media/vp/yx_b_mdio.v \
@@ -93,6 +94,10 @@ step read      { foreach f $srcs { analyze -file $f -define "VQ_SEND" } }
 step elaborate { elaborate -top hardware_test }
 step adc       { read_adc $root/IO.adc }
 step sdc       { read_sdc $root/timing.sdc ; read_sdc $root/timing_a_vq.sdc }
+if {[info exists ::env(ANALYZE_ONLY)] && $::env(ANALYZE_ONLY) eq "1"} {
+    puts "### ANALYZE-ONLY DONE"
+    exit
+}
 step clocks    { puts "CLOCKS: [get_clocks *]" }
 step opt_rtl   { optimize_rtl }
 step opt_gate  { optimize_gate }
