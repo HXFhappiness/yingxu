@@ -26,8 +26,17 @@ module tb_yx8_cosim;
     reg [23:0] prom [0:1023];
     wire [15:0] next_pc;
     reg  [23:0] instr_r;
-    // 对齐由 CPU 复位期 next_pc=0 保证（prom 预取 prom[0]）
-    always @(posedge clk) instr_r <= prom[next_pc[9:0]];
+    // P7-g3T（G0）：取指必须是**2 拍**——地址打一拍 + 存储器寄存输出再一拍。
+    //   原实现只有 1 拍（instr_r <= prom[next_pc]），比 SoC 少一级，导致每条指令
+    //   都读到下一条：JMP/JSR 的第二字被冲掉（npc 高字节取到后续指令），
+    //   稳态也整体错位一字。SoC 侧见 yx8_cart_soc.v：
+    //     raddr_q <= cpu_next_pc;  BRAM .addrb(raddr_q) .doutb(instr_r)
+    //   注释原文“总延迟确定 2 拍（与 CPU 的 S_WAIT 对齐）”。
+    reg  [9:0]  raddr_q;
+    always @(posedge clk) begin
+        raddr_q <= next_pc[9:0];
+        instr_r <= prom[raddr_q];
+    end
 
     // ---- 数据侧模型（与模拟器同语义） --------------------------------------
     reg [7:0] ram [0:223];                  // 0x00-0xDF
@@ -131,7 +140,7 @@ module tb_yx8_cosim;
         wait (done);
         repeat (8) @(posedge clk);          // 冲刷最后的轨迹锁存
         $fclose(f);
-        $display("TB-DONE ret=%0d cyc=%0d halted=%0d", ret, cyc, halted);
+        $display("TB-DONE ret=%0d cyc=%0d halted=%0d sys_halt=%0d", ret, cyc, halted, sys_halt);
         $finish;
     end
 
