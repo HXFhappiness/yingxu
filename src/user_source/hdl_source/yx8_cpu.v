@@ -123,6 +123,21 @@ module yx8_cpu #(
     reg        fz, fn, fc;
     reg        we_reg;
 
+    // P7-g3T（P1）：零标志的判零从"执行拍"下移到"等待拍"。
+    //   路径 u_prog RAM → 译码 → ALU → 判零 → flag_z_reg 有 11 级逻辑
+    //   （LUT5×7、LUT4×2、ADDER×2），73.3 MHz 下 slack 仅 +0.170 ns。
+    //   S_RUN/S_F2 拍只把 ALU 结果与"是否更新零标志"打一拍，判零放在紧随
+    //   其后的 S_WAIT 拍做——S_WAIT 的 exec_cyc=0 本来就不写回，且 flag_z 的
+    //   消费者（br_take / npc）只在下一个 S_RUN 读取，因此周期语义不变。
+    reg  [7:0] alu_q;       // 上一执行拍的 ALU 结果
+    reg        fz_en_q;     // 上一执行拍是否更新零标志
+
+    // 会更新 fz 的操作码：0x10–0x1F（寄存器-寄存器）、0x20–0x29（立即数）、0x2C（MOVI B）
+    // 0x17/0x27（CMP/CMPI）也算——它们不改 alu_r 的写回，但会更新标志。
+    wire fz_en = (op[7:4] == 4'h1)
+              || ((op[7:4] == 4'h2) && (op[3:0] <= 4'h9))
+              || (op == 8'h2C);
+
     always @(*) begin
         alu_r  = v1;
         fz     = flag_z;  fn = flag_n;  fc = flag_c;
@@ -136,7 +151,7 @@ module yx8_cpu #(
         8'h14: begin alu_r = v1 & v2;   fz = (alu_r==8'h00); fn = alu_r[7]; we_reg=1; end
         8'h15: begin alu_r = v1 | v2;   fz = (alu_r==8'h00); fn = alu_r[7]; we_reg=1; end
         8'h16: begin alu_r = v1 ^ v2;   fz = (alu_r==8'h00); fn = alu_r[7]; we_reg=1; end
-        8'h17: begin                    fz = (dif9[7:0]==8'h00); fn = dif9[7]; fc = ~dif9[8]; end
+        8'h17: begin alu_r = dif9[7:0]; fz = (alu_r==8'h00); fn = alu_r[7]; fc = ~dif9[8]; end
         8'h18: begin alu_r = sh_l;      fz = (alu_r==8'h00); fn = alu_r[7]; fc = sh ? shl9[8] : flag_c; we_reg=1; end
         8'h19: begin alu_r = sh_r;      fz = (alu_r==8'h00); fn = alu_r[7]; fc = sh ? shr_c : flag_c;   we_reg=1; end
         8'h1A: begin alu_r = sh_l;      fz=(alu_r==8'h00); fn=alu_r[7]; fc = flag_c; we_reg=1; end
@@ -153,7 +168,7 @@ module yx8_cpu #(
         8'h24: begin alu_r = v1 & v2;   fz = (alu_r==8'h00); fn = alu_r[7]; we_reg=1; end
         8'h25: begin alu_r = v1 | v2;   fz = (alu_r==8'h00); fn = alu_r[7]; we_reg=1; end
         8'h26: begin alu_r = v1 ^ v2;   fz = (alu_r==8'h00); fn = alu_r[7]; we_reg=1; end
-        8'h27: begin                    fz = (dif9[7:0]==8'h00); fn = dif9[7]; fc = ~dif9[8]; end
+        8'h27: begin alu_r = dif9[7:0]; fz = (alu_r==8'h00); fn = alu_r[7]; fc = ~dif9[8]; end
         8'h28: begin alu_r = sh_l;      fz = (alu_r==8'h00); fn = alu_r[7]; fc = sh ? shl9[8] : flag_c; we_reg=1; end
         8'h29: begin alu_r = sh_r;      fz = (alu_r==8'h00); fn = alu_r[7]; fc = sh ? shr_c : flag_c; we_reg=1; end
         8'h2C: begin alu_r = B;         fz = (alu_r==8'h00); fn = alu_r[7]; we_reg=1; end
@@ -223,12 +238,18 @@ module yx8_cpu #(
             flag_z   <= 1'b0;
             flag_c   <= 1'b0;
             flag_n   <= 1'b0;
+            alu_q    <= 8'h00;
+            fz_en_q  <= 1'b0;
             lo_r     <= 8'd0;
             for (i = 0; i < 8; i = i + 1) regs[i] <= 8'd0;
         end
         else begin
             if (exec_cyc) begin
-                flag_z <= fz;
+                // P7-g3T（P1）：零标志改在随后的 S_WAIT 拍按 alu_q 判零，
+                //   这里只把 ALU 结果和"是否更新零标志"打一拍。
+                alu_q   <= alu_r;
+                fz_en_q <= fz_en;
+
                 flag_c <= fc;
                 flag_n <= fn;
 
@@ -267,6 +288,9 @@ module yx8_cpu #(
                 state <= S_WAIT;
             end
             S_WAIT: begin
+                // P7-g3T（P1）：等待拍判零。S_WAIT 的 exec_cyc=0（不写回），
+                //   此处补上标志更新；下一拍 S_RUN 才是 flag_z 的消费者。
+                if (fz_en_q) flag_z <= (alu_q == 8'h00);
                 if (wait_cnt + 2'd1 >= WAIT_CYCLES[1:0]) begin
                     wait_cnt <= 2'd0;
                     state    <= jmp_r ? S_F2 : S_RUN;  // G4: JMP/JSR 二段取指

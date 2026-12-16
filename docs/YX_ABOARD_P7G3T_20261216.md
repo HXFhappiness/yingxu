@@ -1,0 +1,248 @@
+# P7-g3T：B 板 RGMII RX hold 收口 + A 板 flag_z 路径流水化（2026-12-16）
+
+- 分支：`p7g3t-timing`（基于 main `2cea13b`）
+- 路线：`docs/TASK_P7G3T_CLOSEOUT.md` → `docs/TASK_P7G3T_R2.md`（R2 更正了 G0 判据）
+- 本轮不 bitgen、不烧录、不下载、不跑 15 小时长链与 30×2
+
+---
+
+## 0. 勘误：G0 的第二条判据写错了
+
+上一份任务书把 G0 判据写成「`vvp` 输出 `halted=1`」。**这条是错的**，本轮已按 R2 更正。
+
+理由：
+
+1. `torture_gen.py` 生成的程序不使用 `HLT`，停机路径是写 `SYS(0xF6)` 的 bit7：
+   `tb_yx8_cosim.v:80` 侧 `if (daddr == 8'hF6 && dwdata[7]) sys_halt <= 1'b1;`，
+   `yxem.py` 侧 `if a == SYS: if v & 0x80: self.halted = True`。
+2. `TB-DONE` 打印的 `halted` 是 `dut.halted`（=`halted_r`，只在 `op==0x05` 置位），
+   本程序根本不走这条，所以恒 0 与是否正常结束无关。
+3. RTL 比金标多 3 条（3890 vs 3887）是 `sys_halt` 到 `done` 的固定延迟窗口，
+   且 3 条与程序字逐条吻合（见 §1.3），不是错位。
+
+**本轮采用的 G0 口径**：`COSIM: MATCH` + `sys_halt=1` + 尾部多余 ≤8 条且逐条可对 +
+两级取指。未采用「把轨迹打印门控到停机前」的加固——实测该做法会把最后一条有效
+指令也挡掉（3886 < 3887），属于改判据凑绿，已回退。
+
+---
+
+## 1. G0：基线 cosim 门槛（已通过）
+
+### 1.1 四条判据
+
+| # | 判据 | 结果 |
+|---|---|---|
+| G0-A | `cosim_diff.py` 输出 `COSIM: MATCH - 3887 instructions zero-diff` | **PASS** |
+| G0-B | 停机由 `SYS(0xF6)` 写 bit7 触发，`sys_halt=1`；`dut.halted=0` 不扣分 | **PASS**（`TB-DONE ret=3890 cyc=8878 halted=0 sys_halt=1`） |
+| G0-C | RTL 尾部多出 ≤8 条，且每条能在 `t.lst` 同地址找到 | **PASS**（3 条） |
+| G0-D | 取指口径与 SoC 一致：`raddr_q` 打拍 + 寄存读，共 2 拍 | **PASS** |
+
+### 1.2 根因：TB 取指比 SoC 少一级
+
+`tb/tb_yx8_cosim.v` 原为单级取指：
+
+```verilog
+always @(posedge clk) instr_r <= prom[next_pc[9:0]];
+```
+
+而 `yx8_cart_soc.v:446-450` 是两级（注释原文“总延迟确定 2 拍（与 CPU 的 `S_WAIT` 对齐）”）：
+
+```verilog
+reg [9:0] raddr_q;
+always @(posedge pix_clk) raddr_q <= b_raddr;
+// BRAM: .addrb(raddr_q) / .doutb(instr_r)
+```
+
+后果：CPU 每条指令都读到**下一条**。`JMP L0` 是双字指令（`50 16 00` + `00 00 00`），
+单级取指时第二字在 `S_F2` 已被冲成后续指令 `0x26058C`，于是
+`npc = {0x05, 0x16} = 0x0516`，再被 `pc_r <= npc & 16'h03FF` 掩成 278，而正确目标是 22。
+稳态同样整体错位一字（`S_RUN pc=278` 实际看到 `prom[279]`）。
+
+修复：TB 加 `raddr_q` 一级，与 SoC 同口径。**未改 `yx8_cpu.v` 任何字符**。
+
+### 1.3 尾部 3 条与 `t.lst` 对照
+
+| RTL 轨迹（十进制） | 换算 | `t.lst` |
+|---|---|---|
+| `436 32 3 179` | `op=0x20 A=0x03 B=0xB3` | 436: `ADDI R3, -77` |
+| `437 48 6 241` | `op=0x30 A=0x06 B=0xF1` | 437: `LDR R6, [0xF1]` |
+| `438 18 1 7` | `op=0x12 A=0x01 B=0x07` | 438: `SUB R1, R7` |
+
+末条有效退休为 `435 51 3 75` = `op=0x33 STR R3,[0x4B+X]`，该拍 `R3=0xAB`，
+地址 `0x4B+0xAB=0xF6`，写入值 bit7=1 → 双方同时停机。
+
+### 1.4 提交
+
+`1d802ba test(sim): 取指对齐 SoC 两级（raddr_q 打拍 + 寄存读），不改 RTL 语义`
+——按 R2 §2 要求单独成笔，未与 P1 混提。
+
+---
+
+## 2. 任务 A：B 板 RGMII RX hold —— **blocked**
+
+不改 B 板 RTL、不重跑 B 板 TD。证据：`out/p5td/timing_p7c_viol.rpt`（2026-12-02 route）。
+
+### 2.1 对照表
+
+| 项 | 值 | 来源 |
+|---|---|---|
+| PHY 手册 RX tsetup / thold | **缺失** | RTL8211F-CG datasheet（未获取） |
+| RXD0/RXDLY strap 极性 | **缺失** | 同上 |
+| SDC 当前值 | max +0.500 / min −0.400 | `timing_b.sdc` §3.1 |
+| 数据插入延时（实测） | PAD 1.748 ns（INDEL=3） | TD route |
+| 时钟插入延时（实测） | 1.831 + 0.000 + 1.874 = 3.705 ns | TD route |
+| Skew | 3.705 ns | `timing_p7c_viol.rpt` |
+| Setup 余量 | +0.194 ns | 同上 |
+| Hold 余量（TD 判据） | −2.564 ns，10 端点 | 同上 |
+| 物理采样点 | 48.9%（INDEL=3），余量 1.75 ns | `rgmii_to_gmii.v` 三档实测注释 |
+
+三档实测（`src/rgmii_to_gmii.v` 注释记录，非本轮重测）：
+
+| TAP | 采样点 | 物理余量 | TD hold slack |
+|---|---|---|---|
+| INDEL=1 | 54.0% | 1.64 ns | −2.765 |
+| **INDEL=3** | **48.9%** | **1.75 ns** | **−2.564** |
+| INDEL=32 | 17.0% | 0.68 ns | −0.092 |
+
+### 2.2 结论三句
+
+1. TD 判据 `hold_slack = input_delay_min + data_path − (clk_latency + hold)` 要求
+   「数据晚于捕获时钟到达」；本设计为让 IDDR 采样居中，故意「时钟晚于数据」，
+   判据方向与物理余量相反。
+2. 唯一能让 slack 变好的手段（INDEL=32）把采样点从 48.9% 推到 17.0%、余量降到 0.68 ns，
+   属实质劣化，**禁止采用**。
+3. `yx_b_phy_init` 上电即清扩展页 `0xd08` / `RXCR 0x15` bit3，PHY 侧无 ~2 ns 内部延时可用；
+   缺 RTL8211F-CG 的 RGMII RX tsetup/thold 与 strap 极性两份数据，故记 **blocked**。
+
+### 2.3 排除清单
+
+| 方案 | 为什么不 |
+|---|---|
+| `false_path` | 掩盖真实采样关系，板上会间歇性错包 |
+| 删 IDDR | 破坏 DDR 采样语义，等于放弃下半拍数据 |
+| 降 RGMII 速率 | 降低接口速率，违反护栏 |
+| RGMII 改 GMII | 改变接口定义、占用更多引脚，违反护栏 |
+| 无依据调 `set_input_delay` | 缺 PHY 手册/走线支撑，属把违例“调绿” |
+| 反向开 RXDLY | 采样点 4.63 ns > 4 ns 眼宽，直接采到下一位 |
+
+### 2.4 功能侧旁证
+
+`tb_rgmii_loop`（TAP=3 未变）：
+
+```
+RGMII exp_n=116 out_idx=116 errs=0 rxer_last=0
+TB-SUMMARY: ALL PASS
+```
+
+---
+
+## 3. 任务 B：A 板 `flag_z` 路径流水化（P1）
+
+### 3.1 目标路径
+
+`design_top_wrapper/u_cart/u_prog` RAM → `u_cart/u_cpu/flag_z_reg[0]`，
+73.3 MHz，11 级（LUT5×7、LUT4×2、ADDER×2），原 Slack +0.170 ns。
+
+### 3.2 改法（R2 §4.2 四步，只动判零，不动周期语义）
+
+1. `0x17` / `0x27`（CMP/CMPI）补 `alu_r = dif9[7:0]`，并统一写
+   `fz = (alu_r==8'h00); fn = alu_r[7]`。这两条 `we_reg=0`、`is_ldr=0`，
+   `wb_data` 永不写回，补 `alu_r` 无副作用，只是让「判零 = alu_r 是否为 0」对全部
+   会改零标志的指令成立。
+2. 新增译码：
+   ```verilog
+   wire fz_en = (op[7:4] == 4'h1)
+             || ((op[7:4] == 4'h2) && (op[3:0] <= 4'h9))
+             || (op == 8'h2C);
+   ```
+3. 新增打拍（复位清零，`exec_cyc` 拍加载）：`alu_q <= alu_r; fz_en_q <= fz_en;`
+4. 从 `exec_cyc` 块移除 `flag_z <= fz;`，改在 `S_WAIT`：
+   ```verilog
+   if (fz_en_q) flag_z <= (alu_q == 8'h00);
+   ```
+
+### 3.3 为什么不动周期语义
+
+每条指令都必经 `S_WAIT`（该拍 `exec_cyc=0`，不写回），而 `flag_z` 的消费者
+（`br_take` / `npc`）只在下一个 `S_RUN` 读取。判零晚一拍，在任何可观测点之前完成。
+
+### 3.4 验证
+
+| 项 | 结果 |
+|---|---|
+| `tb_yx8_cosim` + `out/g3t` torture | **`COSIM: MATCH - 3887 instructions zero-diff`**（改前改后同一条数） |
+| `tb_cart_soc`（pong） | **`PONG PASS`**，`commits=5993 loaded=1 up_done=1 magic=59584341`，与基线版 CPU 逐项相同 |
+| 逻辑级数 / LUT / BRAM | 见 §4 |
+
+### 3.5 `tb_cart_soc` 的两处测试基础设施修复
+
+该 TB 长期跑不起来（基线 CPU 同样 `commits=0 loaded=0 lstate=0`），与 P1 无关：
+
+1. **SoC 新增端口未接**：`yx8_cart_soc.v` 的 `reload` / `test_mode` 是输入，
+   TB 一直悬空为 X → `else if (reload)` 恒 X，loader 永远停在 `L_IDLE`。
+   已显式接 `reload=0`、`test_mode=0`。
+2. **仿真窗口短于上电复位**：`por_cnt` 在 `sys_clk`(50M) 数到 999_999，POR = 20 ms，
+   而 TB 上限只有 4 ms。已放到 40 ms（2 × POR）。
+
+---
+
+## 4. 任务 C：A 板 TD 复测
+
+### 4.1 前置：发现仓库与活树存在版本漂移（重要）
+
+本轮做 A 板 TD 预检时连续踩到两个**既有**构建缺陷，都不是 P1 引入：
+
+1. `yx8_cart_soc` 报 `module 'yx8_cpu' does not have a parameter named ENABLE_YX81`。
+   原因是活树 `src/` 是 Nov-8 的旧快照，而仓库是 Nov-23 之后的版本；
+   两侧 `yx8_cart_soc.v` / `yx8_cpu.v` 属不同世代（旧版带 YX81 扩展）。
+2. 对齐后 `yx_a_vq_top.v` 报 `cannot find port 'dbg_fast_ok'` 等 4 条。
+   追到 `466be39`（P7-e）：该提交给 `yx_a_vq_top` 加了
+   `.dbg_fast_ok/.dbg_fast_broken/.dbg_multi_state/.dbg_multi_div` 四个**空连接**，
+   却从未给 `yx_a_vq_player` 加同名端口——**仓库自 P7-e 起就无法构建 A 板 TD**。
+   这 4 条都是未连接的调试残留，已删除（不影响任何功能）。
+
+> 由此推论：P7-e 之后记录的 A 板 TD 数字（含 P7-g2b 的 LUT 13,803 / SWNS +0.170）
+> 产自当时漂移的活树，**不宜直接作为本轮 before 基线**。本轮改为在统一的
+> repo 源码集下重新测 before（HEAD CPU）与 after（P1 CPU）。
+
+### 4.2 结果
+
+统一 repo 源码集、同一 `a_vq_route.tcl`（route only，不 bitgen）。基线 = HEAD 版 CPU，
+after = P1 版 CPU。日志：`out/atd_g3t/{10_route_base,11_route_p1,12_route_p1_rerun,13_route_base_repeat}.log`。
+
+| 项 | 基线（HEAD CPU） | P1（flag_z 流水） |
+|---|---|---|
+| 全局 SWNS | **−0.012 ns**（1 处违例） | **0.000 ns**（无违例） |
+| 全局 HWNS | 0.000 ns | 0.000 ns |
+| 违例端点 | 1（`u_vq/u_sender/frag_cnt → launched_shadow`，125M TX，9 级 LUT5×5+ADDER×4） | 0 |
+| 73.3M 域最差路径 | +0.521 ns | +0.592 ns |
+| LUT | 12,373（63.13%） | 12,351（63.02%，**−22**） |
+| REG | 6,821 | 6,808（−13） |
+| BRAM32K | 4 / 16 | 4 / 16 |
+| BRAM9K | 27 | 27 |
+| IO | 124 | 124 |
+| `USR-8225` / `HDL-8007` | 0 / 0 | 0 / 0 |
+
+**确定性与重复性**：P1 版连跑两次 route，两次 `report_timing_summary` 的路径 slack
+逐条相同（`diff` 无差异）。
+
+**关于 `flag_z` 端点本身**：基线报告里仍有含 `flag_z_reg` 网名的路径（1.011 ns / 10 级，
+端点为 `u_cpu/wb_data[7]`）；P1 后整份报告（140 条）中**不再出现 `flag_z` 网名**，
+说明该锥体已退出该域最差路径集合（域内最差 +0.592 ns）。
+结构上判零链由「ALU → 8 位归约 → `flag_z`」变为「`alu_q` 寄存 → 1 级 LUT → `flag_z`」，
+原 11 级组合链上的 2 级归约已摘除。
+
+**归因声明（必须如实）**：全局由 −0.012 变为 0.000 **不能全部归功于 P1**。基线那条
+唯一违例在 `u_vq/u_sender`（125M TX），不在本轮改动范围内；它在本轮基线里只剩
+−0.012 ns，属布局扰动量级。本轮可确证的收益是：LUT −22、REG −13、
+`flag_z` 锥体退出最差路径表、功能完全不（cosim + 卡带双证）。
+
+---
+
+## 5. 残留风险
+
+- B 板 hold 的 blocked 结论依赖两份缺失的 PHY 数据；拿到 RTL8211F-CG datasheet 后
+  应复核 tsetup/thold，并考虑用 PLL 相移时钟做捕捉（需新增时钟域，本轮禁止）。
+- A 板 125M TX 的 +0.189 ns 仍是全局瓶颈，本轮不处理。
+- `tb_cart_soc` 的两处修复属测试基础设施，历史卡带回归结论需以此为准重新解读。
+- 30×2 长稳仍未通过，本轮未跑。
