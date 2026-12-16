@@ -332,11 +332,7 @@ module yx_a_vq_top #(
             .dbg_read_state          (),
             .dbg_read_spi_rec_data   (),
             .dbg_read_addr_done      (),
-            .dbg_read_data_done      (),
-            .dbg_fast_ok             (),
-            .dbg_fast_broken         (),
-            .dbg_multi_state         (),
-            .dbg_multi_div           ()
+            .dbg_read_data_done      ()
         );
 
         assign src_data  = sd_data_w;
