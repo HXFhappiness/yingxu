@@ -27,6 +27,12 @@ module tb_cart_soc;
     reg       sd_valid = 1'b0;
     reg key0_n = 1'b1, key1_n = 1'b1;
     reg pix_frame_tick = 1'b0;
+    // P7-g3T：SoC 后来新增了 reload / test_mode 两个输入，本 TB 一直没接（悬空为
+    //   X）→ yx8_cart_soc.v:262 的 `else if (reload)` 恒为 X，loader 永远停在
+    //   L_IDLE（实测 lstate=0、commits=0、byte_idx=x）。这里显式接常量：
+    //   test_mode=0（不走内置自测）、reload=0（不切卡）。
+    reg reload = 1'b0;
+    reg test_mode = 1'b0;
 
     wire        cart_restart, cart_busy, cart_hb;
     wire        spr_we, spr_en;
@@ -44,6 +50,7 @@ module tb_cart_soc;
         .sys_clk(sys_clk), .pix_clk(pix_clk),
         .pix_rst(pix_rst), .sys_rst(sys_rst),
         .en(en), .sd_ready(sd_ready),
+        .reload(reload), .test_mode(test_mode),
         .sd_data(sd_data), .sd_valid(sd_valid),
         .key0_n(key0_n), .key1_n(key1_n),
         .pix_frame_tick(pix_frame_tick),
@@ -167,7 +174,12 @@ module tb_cart_soc;
                  $time, dut.lstate, dut.wcnt, dut.words_r, dut.bph, byte_idx, nbytes);
 
     initial begin
-        #4_000_000;   // 4 ms 仿真上限
+        // P7-g3T：原为 4 ms，短于 SoC 的上电复位窗口。yx8_cart_soc.v 的 por_cnt
+        //   在 sys_clk(50M) 上数到 999_999 才放行，POR = 20 ms；4 ms 时整套 SoC
+        //   仍在复位里，loader 恒 L_IDLE、cart_restart 从不脉冲（实测
+        //   commits=0 loaded=0 lstate=0，基线 CPU 同样如此，与 CPU 改动无关）。
+        //   放到 40 ms（2 × POR）留足加载 + 首帧提交余量。
+        #40_000_000;
         $display("[TB] commits=%0d loaded=%0d up_done=%0d lstate=%0d magic=%h",
                  commits, dut.loaded_p, dut.up_done, dut.lstate, dut.magic_r);
         `ifdef CHECK_PONG
