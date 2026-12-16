@@ -104,6 +104,43 @@ step opt_gate  { optimize_gate }
 step place     { place }
 step route     { route }
 step timing    { update_timing -mode final }
+# P7-g3T（R3）：路径级对账。PATH_RPT=<tag> 时在 route 之后按端点抓三条路径，
+# 报告落 $out/path_<tag>_{p1,p2,p3}.rpt。网表会重命名寄存器（*_syn_NNN / 层次名），
+# 一律用 get_pins -hier 通配定位，不写死名字。
+#   P-1  u_prog RAM 输出寄存 → flag_z_reg.d      （任务书原始目标路径）
+#   P-2  u_prog RAM 输出寄存 → wb_data[7] 相关寄存 （基线报告里实际出现的那条）
+#   P-3  alu_q 寄存器 .q      → flag_z_reg.d      （P1 新结构下的判零链）
+if {[info exists ::env(PATH_RPT)] && $::env(PATH_RPT) ne ""} {
+    set tag $::env(PATH_RPT)
+    step pathrpt {
+        # 端点：flag_z 被实现为 LE（LUT+FF 合并），FF 的 D 脚名为 *.d[0]/d[1]
+        set eps [get_pins -hier *flag_z*]
+        set cand {}
+        foreach p $eps {
+            if {[regexp {\.d\[[01]\]$} $p]} { lappend cand $p }
+        }
+        puts "### RPT($tag) flagz_pins=[llength $eps] d_pins=[llength $cand]"
+        puts "### RPT($tag) cand: $cand"
+        set i 0
+        foreach p $cand {
+            incr i
+            set rc [catch { report_timing -to $p -file $out/path_${tag}_flagz_$i.rpt } e]
+            puts "### RPT($tag) flagz_$i rc=$rc pin=$p $e"
+        }
+        # P-2：基线里实际出现的那条（端点 wb_data[7] 附近）
+        set wb {}
+        foreach p [get_pins -hier *wb_data*] {
+            if {[regexp {wb_data\[7\]} $p] && [regexp {\.d\[[01]\]$} $p]} { lappend wb $p }
+        }
+        puts "### RPT($tag) wb7_pins=[llength $wb]"
+        if {[llength $wb]} {
+            set rc [catch { report_timing -to [lindex $wb 0] -file $out/path_${tag}_wb7.rpt } e]
+            puts "### RPT($tag) wb7 rc=$rc $e"
+        }
+        # P-3 存在性：alu_q 是否还在网表里
+        puts "### RPT($tag) aluq_pins=[llength [get_pins -hier *alu_q*]]"
+    }
+}
 step sum       { report_timing_summary -file $out/timing_vq.rpt }
 step vio       { report_timing_summary -viol_only -file $out/timing_vq_viol.rpt }
 step area      { report_area -io_info -step route -file $out/area_vq.rpt }

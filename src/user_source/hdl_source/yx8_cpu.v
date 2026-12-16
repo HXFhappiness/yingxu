@@ -129,8 +129,11 @@ module yx8_cpu #(
     //   S_RUN/S_F2 拍只把 ALU 结果与"是否更新零标志"打一拍，判零放在紧随
     //   其后的 S_WAIT 拍做——S_WAIT 的 exec_cyc=0 本来就不写回，且 flag_z 的
     //   消费者（br_take / npc）只在下一个 S_RUN 读取，因此周期语义不变。
-    reg  [7:0] alu_q;       // 上一执行拍的 ALU 结果
-    reg        fz_en_q;     // 上一执行拍是否更新零标志
+    //   ★ P7-g3T（R3）：综合会把这两级打拍 retiming 回单级（实测 route 后网表里
+    //     `*alu_q*` 命中 0），等于把本改动悄悄撤掉。加 keep/preserve 属性钉住寄存器，
+    //     仅为让 P1 结构可观测，不改任何功能语义。
+    (* keep = "true", preserve = "true" *) reg  [7:0] alu_q;   // 上一执行拍的 ALU 结果
+    (* keep = "true", preserve = "true" *) reg        fz_en_q; // 上一执行拍是否更新零标志
 
     // 会更新 fz 的操作码：0x10–0x1F（寄存器-寄存器）、0x20–0x29（立即数）、0x2C（MOVI B）
     // 0x17/0x27（CMP/CMPI）也算——它们不改 alu_r 的写回，但会更新标志。
