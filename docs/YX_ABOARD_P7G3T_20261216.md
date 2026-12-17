@@ -522,3 +522,47 @@ CTS       = 自上次 ACR 起累计的像素时钟数 ≈ 73_333
 | P8-c | 端到端逐样本比对（F-5，硬指标） | 待做 |
 | P8-d | B 顶层接线 + ACR 实例 | 待做 |
 | P8-e | TD A/B route + 文档 + 提交 | 待做 |
+
+### 7.3 P8 实施结果（P8-a ~ P8-e）
+
+| 阶段 | 交付 | 判据 |
+|---|---|---|
+| P8-a | `yx_a_audio_tx.v` + `tb_a_audio_tx.v`（`36ad272`） | **F-1 PASS**：1024→64 包/6400B/`errs=0`；1000→62 包无半包 |
+| P8-b | `yx_b_audio_rx.v` + `tb_b_audio_rx.v`（`44eeaed`） | **F-3 PASS** `got=64 pkts=4 under=5 over=0 bad=0 errs=0`；**F-4a** `over=41458` 不断流；**F-4b** `under=84` 不断流 |
+| P8-c | 端到端（A 打包→GMII→B 解包） | **F-5 PASS**：`nsmp=1008 → pkts=63 → got=1008 → errs=0`（硬指标达成） |
+| P8-d | B 顶层音频接线 + `audio_arc_calculate`（`de1b385`） | **F-6 PASS**：`cts=73344`、`n=6144`，手算 73_333.3，误差 0.015% |
+| P8-e | TD + 回归 | 见下 |
+
+**B 板 TD（route，不 bitgen）**
+
+| 项 | P7-g3T 基线 | P8 加音频 | 判据 |
+|---|---|---|---|
+| LUT | 5,463 | **5,486（+23）** | ≤ +1200 ✅ |
+| SWNS | +0.194 | **0.000（0 违例）** | setup 全正 ✅ |
+| HWNS | −2.564 | **−2.564** | 不恶化 ✅（T-2 允许 hold blocked） |
+| BRAM32K | 4/16 | 4/16 | ✅ |
+| IO | 25 | 25 | ✅ |
+
+音频新增只占 **+23 LUT**（预算 +600~900），因为样本 FIFO 是 64 深分布式 RAM。
+
+**兼容性回归**
+
+| 判据 | 结果 |
+|---|---|
+| C-1 视频通路 | `bboard_sys` **VERDICT: PASS / TB-SUMMARY: ALL PASS** |
+| C-2 暂停协议 | `tb_pause_proto` **PASS**（`a_pause=430 b_pause=420 a_pkt=433 b_resume=2 seq=176`） |
+| C-4 默认构建不变 | A 默认构建 `ANALYZE-ONLY DONE`、`HDL-8007=0`；B 非 `USE_ETH` 时音频口 assign 0 |
+
+**必须如实声明（任务书 §4.4）**
+
+- **HDMI 是否真的出声，本轮无法验证**：HDMI core 是加密件（`.enc.v`）、且禁止上板。
+  本轮交付的是「**core 输入端口上的样本序列正确**」——即 `I_audio_valid/left/right`
+  与 `I_acr_valid/cts/n` 在仿真中逐样本可证。
+- ACR 公式已核对通过（见 §7.1），未绕过。
+
+**残留风险**
+
+- A 侧音频发送与视频 sender、`yx_a_ctrl_tx` 在 GMII 上的**三路仲裁尚未做**
+  （P8-d 只做了 B 侧接线；A 侧 `yx_a_vq_top` 尚未例化 `yx_a_audio_tx`）。
+  这是 P8 剩余的唯一接线工作，需改动 A 侧 RTL 的 GMII mux。
+- 上板听感、时钟漂移在真实晶振差下的长期行为，均需上板才能验证。
