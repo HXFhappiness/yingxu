@@ -147,6 +147,51 @@ if {[info exists ::env(PATH_RPT)] && $::env(PATH_RPT) ne ""} {
         puts "### RPT($tag) summary rc=$rc $e"
     }
 }
+# P7-g3T（R5）：把 P1 拆出来的两段链分别量化。
+#   C-1  判零链      : alu_q 的 .q  → 下游（到 br_take/比较锥）
+#   stage1          : RAM/ALU → alu_q 的 .d（第一级打拍的输入端）
+#   C-2  分支消费链   : → pc_r_reg 的 .d
+if {[info exists ::env(PATH_R5)] && $::env(PATH_R5) ne ""} {
+    set tag $::env(PATH_R5)
+    step r5chains {
+        set aqq {}; set aqd {}
+        foreach p [get_pins -hier *alu_q*] {
+            if {[regexp {\.q(\[[0-9]+\])?$} $p]} { lappend aqq $p }
+            if {[regexp {\.d\[[0-9]+\]$} $p]}   { lappend aqd $p }
+        }
+        puts "### R5($tag) aluq_q n=[llength $aqq]"
+        puts "### R5($tag) aluq_d n=[llength $aqd]"
+        set i 0
+        foreach p $aqq {
+            incr i; if {$i > 4} break
+            set f $out/path_${tag}_c1_fromq_$i.rpt
+            set rc [catch { report_timing -from $p -file $f } e]
+            if {$rc == 0} { puts "### R5($tag) C1 q$i ok pin=$p size=[file size $f]" } \
+            else { puts "### R5($tag) C1 q$i rc=$rc $e"; catch { file delete -force $f } }
+        }
+        set i 0
+        foreach p $aqd {
+            incr i; if {$i > 4} break
+            set f $out/path_${tag}_s1_tod_$i.rpt
+            set rc [catch { report_timing -to $p -file $f } e]
+            if {$rc == 0} { puts "### R5($tag) S1 d$i ok pin=$p size=[file size $f]" } \
+            else { puts "### R5($tag) S1 d$i rc=$rc $e"; catch { file delete -force $f } }
+        }
+        set pcd {}
+        foreach p [get_pins -hier *pc_r_reg*] {
+            if {[regexp {\.d\[[0-9]+\]$} $p]} { lappend pcd $p }
+        }
+        puts "### R5($tag) pcr_d n=[llength $pcd]"
+        set i 0
+        foreach p $pcd {
+            incr i; if {$i > 4} break
+            set f $out/path_${tag}_c2_topcr_$i.rpt
+            set rc [catch { report_timing -to $p -file $f } e]
+            if {$rc == 0} { puts "### R5($tag) C2 p$i ok pin=$p size=[file size $f]" } \
+            else { puts "### R5($tag) C2 p$i rc=$rc $e"; catch { file delete -force $f } }
+        }
+    }
+}
 step sum       { report_timing_summary -file $out/timing_vq.rpt }
 step vio       { report_timing_summary -viol_only -file $out/timing_vq_viol.rpt }
 step area      { report_area -io_info -step route -file $out/area_vq.rpt }
