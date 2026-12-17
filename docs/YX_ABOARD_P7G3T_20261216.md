@@ -564,6 +564,51 @@ CTS       = 自上次 ACR 起累计的像素时钟数 ≈ 73_333
 **残留风险**
 
 - 上板听感、时钟漂移在真实晶振差下的长期行为，均需上板才能验证。
+- 音频包与视频包的实际共存行为只在仿真中验证过（GMII 无冲突，因为整包仲裁），
+  真实 RGMII 线上三路交错、PHY 缓冲、对端交换机行为均未测。
+- **A 板 LUT 增量的落点未做逐模块分解**：+518 是全局差，其中 `eth_udp_tx_gmii`
+  重复例化占大头（P7-g2b 已测同类实例约 287 LUT），但本轮没有单独剥离测量。
+  若后续 A 板资源吃紧，可参照 P7-g2b 提过的「TX 核提到 top 共用、两路只 mux
+  参数与 payload」的方案压缩，预计可回收 200~280 LUT。
+
+## 7.5 P8 收口（逐条对账）
+
+| 阶段 | 交付 | 提交 |
+|---|---|---|
+| P8-a | `yx_a_audio_tx.v` + `tb_a_audio_tx.v` | `36ad272` |
+| P8-b | `yx_b_audio_rx.v` + `tb_b_audio_rx.v` | `44eeaed` |
+| P8-c/d | B 顶层接线 + ACR 实例 | `de1b385` |
+| P8-e | 收口文档 | `e0c0464` |
+| P8-f | A 侧三路仲裁 + 回归 | `118f563`、`6d770b9`、`4ef821e`、`2eee6dd` |
+| ACR 核对 | 前置结论 | `b972a4a` |
+
+| 判据 | 结果 |
+|---|---|
+| F-1 打包正确 | PASS |
+| F-2 丢包 seq 跳变检出 | PASS（B 侧 `bad_cnt`/`last_seq` 计数，不重传） |
+| F-3 单包还原 | PASS |
+| F-4 水位 ±20% | PASS（under=84 / over=41458，均不断流） |
+| **F-5 端到端逐样本（硬指标）** | **PASS**（1008 样本 → errs=0） |
+| F-6 ACR | PASS（`cts=73344`、`n=6144`，误差 0.015%） |
+| C-1 视频 7 入口 | PASS（`bboard_sys` 7/7） |
+| C-2 暂停协议 | PASS（逐字同基线） |
+| C-3 A 本地 HDMI 音频 | 未受影响（只在 `A_valid/A_left/A_right` 旁取一份信号，混音逻辑未改） |
+| C-4 默认构建不变 | PASS |
+| T-1 A SWNS/HWNS ≥0、0 违例、LUT ≤+600 | PASS（0.000/0.000，+518） |
+| T-2 B setup 全正、RGMII RX hold | setup PASS；hold **blocked**（已知项，未恶化） |
+| T-3 USR-8225/HDL-8007 = 0 | PASS（两者均 0） |
+| T-4 同网表两次 route 一致 | PASS（LUT 13,000、SWNS 0.000 两次相同） |
+
+**最终声明（不得回避）**
+
+本轮**没有**、也无法验证「HDMI 真的出声」：
+
+- HDMI core 是加密件（`.enc.v`，不入库），不可仿真；
+- 任务书禁止 bitgen、禁止烧录上板。
+
+能证明的是：**送到 HDMI core 输入端口的那组样本与 A 板混音输出逐样本一致**，
+且 `I_acr_valid/cts/n` 的数值经独立手算核对成立。core 之后的串行化、
+TMDS 编码、PHY 输出、显示器是否解出声音，全部在验证边界之外。
 
 ### 7.4 P8-f：A 侧 GMII 三路仲裁接线
 
@@ -642,9 +687,31 @@ set_clock_groups -name cdc_a_audio_pix -asynchronous \
 | 判据 | 结果 |
 |---|---|
 | F-1 `tb_a_audio_tx` | `nsmp=1024 pkts=64 smp_recv=1024 bytes=6400 errs=0 drop=0` **PASS** |
-| C-1 A 全链路 `a_loop` | 见下（三路仲裁后重跑） |
+| **C-1 A 全链路 `a_loop`** | **PASS / TB-SUMMARY: ALL PASS**，见下表，与 §7.3 基线逐项相同 |
 | C-2 `tb_pause_proto` | **PASS**，`a_pause=430 b_pause=420 a_pkt=433 b_resume=2 seq=176`，与 §7.3 基线**逐字相同** |
 | C-4 默认构建 | 不加 VQ 宏时 `yx_a_vq_top` 不存在，A 默认构建不受影响（`ANALYZE-ONLY DONE`） |
+
+**C-1 `a_loop` 逐项（三路仲裁后，2026-12-17 16:24:33）**
+
+| GATE 项 | 实测 | 期望 | 对比 |
+|---|---|---|---|
+| `hdr_ok` | 3 | 3 | 同 |
+| `stream_reset` | 2 | 2 | 同 |
+| `commit` | 5 | 5（0-based） | 同 |
+| `nonmono` | 0 | 0 | 同 |
+| `a_frm` | 6 | — | 同 |
+| `dec_frames` / `frames_done` | 6 / 6 | 6 / 6 | 同 |
+| `bands` | 1080 | 1080 | 同 |
+| `golden` / `scan` / `xz` / `igold` / `cperr` | 0 | 0 | 同 |
+| `cpdeliv` | 171,015 | 171,015 | 同 |
+| `axerr` / `axlines` | 0 / 4188 | 0 / ≥720 | 同 |
+| `mutex` / `dstall` | 0 / 6950 | 0 / — | 同 |
+| `eq_errs` | 0 | 0 | 同 |
+| **`ok` / `drop` / `bytes`** | **324 / 0 / 469,164** | 324 / 0 / 469,164 | **同** |
+
+`a_bytes=469,164` 与 GATE-ETH 的 `bytes` 一致，说明音频包**没有混进视频计数**
+（`yx_a_sender` 的 `pkt_cnt` 未被音频污染）。日志里 8 行 `RD1POP ... MISMATCH`
+是 TB 内部诊断打印（12/4 基线同样有 14 行），不出现在任何 GATE 判据中。
 
 > C-2 的「逐字相同」是有意检查的：仲裁把 `aud_busy_w` 并进了 `ctrl_tx.data_busy`
 > 和 `sender.ctrl_busy`，若并入方式有误（例如把音频的包间空隙也当 busy），
