@@ -277,7 +277,13 @@ wire [15:0] wav_dbg_rate_w;     // G6diag
         .O_tmds_ch0_p   (O_tmds_ch0_p),
         .O_tmds_ch1_p   (O_tmds_ch1_p),
         .O_tmds_ch2_p   (O_tmds_ch2_p),
-        .O_tmds_clk_p   (O_tmds_clk_p)
+        .O_tmds_clk_p   (O_tmds_clk_p),
+
+        // P8: local audio + pixel clock for VQ audio TX
+        .O_vq_audio_valid (vq_audio_valid),
+        .O_vq_audio_left  (vq_audio_left),
+        .O_vq_audio_right (vq_audio_right),
+        .O_vq_pixel_clk   (vq_audio_clk)
     );
 
     // Constant mask of valid indicator segments (one bit per image).
@@ -536,7 +542,7 @@ wire [15:0] wav_dbg_rate_w;     // G6diag
                     fade_shift_r <= 4'd0;
                     // Also catches a key press that arrived mid-transition: the
                     // key handler already moved img_idx, so index inequality is the
-                    // complete trigger (img_restart must NOT be driven here â€” it is
+                    // complete trigger (img_restart must NOT be driven here â€? it is
                     // owned by the key-handler block; HDL-8007 otherwise).
                     // Gated by photo mode: in cart mode the carousel must never
                     // auto-trigger and the BMP loader would swallow the cart stream.
@@ -882,7 +888,7 @@ wire [15:0] wav_dbg_rate_w;     // G6diag
         end
     end
 
-    // TEMP DIAGNOSTIC TELEMETRY (2026-10-26 SD bring-up): REMOVED 2026-10-26 â€”
+    // TEMP DIAGNOSTIC TELEMETRY (2026-10-26 SD bring-up): REMOVED 2026-10-26 â€?
     // SD init + full multi-sector read verified on board (build6/7, seeds 29/36).
     // RE-ADDED 2026-10-26: cart-mode loader stall diagnosis. Remove after G4 closes.
 // G6diag: music mode -> telemetry carries wav internals instead of cart debug
@@ -999,6 +1005,11 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
     wire        vq_tft_hs, vq_tft_vs, vq_tft_de;
     wire        vq_pix_clk, vq_pix_lock;
 
+    // P8: audio from design_top_wrapper (73.33M pixel domain)
+    wire        vq_audio_valid;
+    wire [23:0] vq_audio_left, vq_audio_right;
+    wire        vq_audio_clk;
+
     wire        vq_in_menu  = (vq_pl_state == 4'd4);
     wire        vq_in_play  = (vq_pl_state == 4'd5);
     wire        vq_key_enter= vq_k1_short & vq_in_menu;
@@ -1090,7 +1101,11 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
         .phy_rxcr_r   (vq_phy_rxcr),
         .dbg_gmii_txd (),
         .dbg_gmii_txen(),
-        .ctrl_en      (1'b1),          // P7-g2b: pause/resume control always on
+        .ctrl_en      (1'b1),
+        .audio_valid (vq_audio_valid),
+        .audio_l     (vq_audio_left),
+        .audio_r     (vq_audio_right),
+        .audio_clk   (vq_audio_clk),          // P7-g2b: pause/resume control always on
         .dbg_ctrl_pkt_cnt  (),
         .dbg_ctrl_pause_cnt()
     );

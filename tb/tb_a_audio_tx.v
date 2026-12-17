@@ -37,6 +37,7 @@ module tb_a_audio_tx;
         .clk_aud (clk_aud), .rst_aud (rst_aud),
         .audio_valid (a_valid), .audio_l (a_l), .audio_r (a_r),
         .clk125 (clk125), .rst125 (rst125), .enable (enable),
+        .hold_off (1'b0),
         .gmii_tx_clk (txclk), .gmii_txd (txd), .gmii_txen (txen),
         .tx_busy (busy),
         .pkt_cnt (pkt_cnt), .seq_out (seq_out), .drop_cnt (drop_cnt)

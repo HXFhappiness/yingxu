@@ -134,6 +134,14 @@ module yx_a_vq_top #(
     // ---- P7-g2b：暂停控制通道 ----
     //   ctrl_en=1 正常发 PAUSE/RESUME；TB 的 +NO_CTRL 负对照置 0。
     input  wire        ctrl_en,
+
+    // ---- P8：A 板本地 48 kHz 立体声（来自 design_top_wrapper 的混音结果）----
+    //   非 VQ 构建不存在；VQ 构建下由顶层接入，只"复制一份"去发送，
+    //   不改变本地 HDMI 的 A_valid/A_left/A_right 驱动。
+    input  wire        audio_valid,
+    input  wire [23:0] audio_l,
+    input  wire [23:0] audio_r,
+    input  wire        audio_clk,       // 73.33M 像素域（音频样本的产生时钟）
     output wire [15:0] dbg_ctrl_pkt_cnt,   // 已发控制包（观测）
     output wire [15:0] dbg_ctrl_pause_cnt, // 其中 PAUSE（含 10 ms 重发）
 
@@ -405,14 +413,23 @@ module yx_a_vq_top #(
     //   控制包优先：ctrl_busy（armed|tx_en_pulse|st!=IDLE）接 sender，
     //   sender 在 S_IDLE 见到 ctrl_busy 就让路；ctrl_tx 只在 data_busy
     //   （tx_busy）连续 4 拍为 0 时起包。两核互斥，线上无重叠。
-    wire [7:0]  snd_txd, ctl_txd;
-    wire        snd_txen, ctl_txen;
+    wire [7:0]  snd_txd, ctl_txd, aud_txd;
+    wire        snd_txen, ctl_txen, aud_txen;
     wire        ctrl_busy_w;            // 控制核占用（→ sender）
     wire        snd_tx_busy_w;          // 数据核非空（→ ctrl_tx）
     wire        snd_buf_empty_w;        // 分片 FIFO 排空（→ ctrl_tx）
+    wire        aud_busy_w;             // 音频核占用（→ sender / ctrl_tx）
 
-    assign gmii_txd  = ctl_txen ? ctl_txd : snd_txd;
-    assign gmii_txen = ctl_txen | snd_txen;
+    // ---- P8：三路整包仲裁（控制 > 音频 > 视频）----
+    //   与 P7-g2b 的两路仲裁同构：每路只在"线路空闲"时起包，
+    //   一旦起包就独占整包，线上不会重叠。
+    //   · 音频让路条件：控制占用或视频占用
+    //   · 视频让路条件：控制占用或音频占用（都接到 sender 的 ctrl_busy）
+    //   · 控制让路条件：视频非空或音频占用（接到 ctrl_tx 的 data_busy）
+    assign gmii_txd  = ctl_txen ? ctl_txd : (aud_txen ? aud_txd : snd_txd);
+    assign gmii_txen = ctl_txen | aud_txen | snd_txen;
+
+    wire line_busy_w = ctrl_busy_w | snd_tx_busy_w;   // 音频的让路条件
 
     // 用户暂停：clk50（播放器）→ 125M 两级同步
     reg  [1:0] paused_ff;
@@ -433,7 +450,7 @@ module yx_a_vq_top #(
         .rst_p         (rst_p),
         .paused        (paused_125),
         .enable        (ctrl_en),
-        .data_busy     (snd_tx_busy_w),
+        .data_busy     (snd_tx_busy_w | aud_busy_w),
         .buf_empty     (snd_buf_empty_w),
         .gmii_tx_clk   (),
         .gmii_txd      (ctl_txd),
@@ -443,6 +460,33 @@ module yx_a_vq_top #(
         .ctrl_seq      (),
         .pause_tx_cnt  (dbg_ctrl_pause_cnt),
         .resume_tx_cnt ()
+    );
+
+    // ---- P8：音频发送核（UDP 5003）----
+    yx_a_audio_tx #(
+        .DST_MAC  (DST_MAC),
+        .DST_IP   (DST_IP),
+        .DST_PORT (16'd5003),
+        .SRC_MAC  (SRC_MAC),
+        .SRC_IP   (SRC_IP),
+        .SRC_PORT (16'd5003)
+    ) u_audio_tx (
+        .clk_aud      (audio_clk),      // 73.33M 音频域
+        .rst_aud      (rst_p),
+        .audio_valid  (audio_valid),
+        .audio_l      (audio_l),
+        .audio_r      (audio_r),
+        .clk125       (clk125),
+        .rst125       (rst_p),
+        .enable       (ctrl_en),        // 与控制包同一开关（NO_CTRL 负对照一并生效）
+        .hold_off     (line_busy_w),
+        .gmii_tx_clk  (),
+        .gmii_txd     (aud_txd),
+        .gmii_txen    (aud_txen),
+        .tx_busy      (aud_busy_w),
+        .pkt_cnt      (),
+        .seq_out      (),
+        .drop_cnt     ()
     );
 
     wire        cr_update_cdc;
@@ -477,7 +521,7 @@ module yx_a_vq_top #(
         .gmii_txd       (snd_txd),
         .gmii_txen      (snd_txen),
         .src_paused     (paused_125),
-        .ctrl_busy      (ctrl_busy_w),
+        .ctrl_busy      (ctrl_busy_w | aud_busy_w),
         .tx_busy        (snd_tx_busy_w),
         .buf_empty      (snd_buf_empty_w),
         .tx_byte_cnt    (tx_byte_cnt),

@@ -46,6 +46,7 @@ module yx_a_audio_tx #(
     input  wire        clk125,
     input  wire        rst125,
     input  wire        enable,          // 0 = 不发（构建/负对照用）
+    input  wire        hold_off,        // 1 = 线路被别的流占用，本拍不得起包
 
     // ---- 厂商 UDP 发送核（整包由 top 与视频/控制 GMII mux）----
     output wire        gmii_tx_clk,
@@ -199,7 +200,8 @@ module yx_a_audio_tx #(
 
             case (st)
             A_IDLE: begin
-                if (fill >= SMP_PER_PKT[4:0]) begin
+                // 三路仲裁（P8-d）：只有线路空闲时才起包，且必须攒满一包
+                if (fill >= SMP_PER_PKT[4:0] && !hold_off) begin
                     st         <= A_START;
                     tx_en_pulse<= 1'b1;
                     pay_idx    <= 8'd0;

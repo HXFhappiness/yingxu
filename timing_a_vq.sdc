@@ -30,3 +30,14 @@ set_clock_groups -name cdc_a_sys_rx -asynchronous \
 set_clock_groups -name cdc_a_pix_sys -asynchronous     -group [get_clocks {sys_clk_50m}]     -group [get_clocks {*u_vqpix*clkc[1]}]
 
 set_clock_groups -name cdc_a_pix_tx -asynchronous     -group [get_clocks {*u_vqpix*clkc[1]}]     -group [get_clocks {u_vq/u_pll/pll_inst.clkc[0]}]
+
+# -----------------------------------------------------------------------------
+# P8: audio CDC — the sample FIFO crosses 125M TX domain -> HDMI pixel domain
+#   (design_top_wrapper/U_pll clkc[1], 73.33M). The pixel-domain clock of the
+#   HDMI PLL was NOT in any asynchronous group before, so the async-FIFO
+#   gray-code synchronisers were timed as if synchronous (measured SWNS -7.557).
+#   yx_a_afifo uses gray pointers + 2FF sync on both sides, which is a genuine
+#   CDC, so declaring the pair asynchronous is correct (not a false path).
+set_clock_groups -name cdc_a_audio_pix -asynchronous \
+    -group [get_clocks {u_vq/u_pll/pll_inst.clkc[0]}] \
+    -group [get_clocks {*design_top_wrapper/U_pll*clkc[1]}]

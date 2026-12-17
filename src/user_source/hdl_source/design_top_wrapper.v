@@ -85,7 +85,14 @@ module design_top_wrapper (
     output wire                             O_tmds_ch1_p                            ,
     output wire                             O_tmds_ch2_p                            ,
     output wire                             O_tmds_clk_p                            ,
-    output wire         [   3: 0]           O_hdmi_debug                            
+    output wire         [   3: 0]           O_hdmi_debug,
+
+    // ---- P8：把本地音频与像素时钟引出，供 VQ 音频发送核"复制一份"用 ----
+    //   不影响本模块内部 HDMI 的 A_valid/A_left/A_right 驱动。
+    output wire                             O_vq_audio_valid,
+    output wire         [  23: 0]           O_vq_audio_left,
+    output wire         [  23: 0]           O_vq_audio_right,
+    output wire                             O_vq_pixel_clk                            
 );
 
     wire S_pll_lock                                 ;
@@ -531,6 +538,11 @@ assign O_bmp_sd_ready = I_music_en ? wav_sd_ready : bmp_sd_ready;
     assign A_valid = I_game_mode ? psg_valid : S_audio_valid;
     assign A_left  = I_game_mode ? mix_l_sat : S_audio_left_data;
     assign A_right = I_game_mode ? mix_r_sat : S_audio_right_data;
+
+    assign O_vq_audio_valid = A_valid;
+    assign O_vq_audio_left  = A_left;
+    assign O_vq_audio_right = A_right;
+    assign O_vq_pixel_clk   = S_pixel_clk;
 
     // -------------------------------------------------------------------------
     // Sprite overlay layer (v1). Sits after the replay stage and before HDMI.
