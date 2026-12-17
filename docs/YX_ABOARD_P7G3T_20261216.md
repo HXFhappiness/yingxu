@@ -643,4 +643,11 @@ set_clock_groups -name cdc_a_audio_pix -asynchronous \
 |---|---|
 | F-1 `tb_a_audio_tx` | `nsmp=1024 pkts=64 smp_recv=1024 bytes=6400 errs=0 drop=0` **PASS** |
 | C-1 A 全链路 `a_loop` | 见下（三路仲裁后重跑） |
+| C-2 `tb_pause_proto` | **PASS**，`a_pause=430 b_pause=420 a_pkt=433 b_resume=2 seq=176`，与 §7.3 基线**逐字相同** |
 | C-4 默认构建 | 不加 VQ 宏时 `yx_a_vq_top` 不存在，A 默认构建不受影响（`ANALYZE-ONLY DONE`） |
+
+> C-2 的「逐字相同」是有意检查的：仲裁把 `aud_busy_w` 并进了 `ctrl_tx.data_busy`
+> 和 `sender.ctrl_busy`，若并入方式有误（例如把音频的包间空隙也当 busy），
+> 控制包的发送时刻会偏移，`a_pause`/`a_pkt` 的计数必然变化。数字不变说明
+> 音频在无样本时对线上是**完全透明**的。`yx_a_ctrl_tx.v` 与 `yx_a_vq_sender.v`
+> 本体在 `9c4f428..HEAD` 上 diff 为空，未改动。
