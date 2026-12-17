@@ -56,7 +56,12 @@ module yx8_cpu #(
 
     // ---- 寄存器堆 / 标志 / 硬件栈 ----------------------------------------
     reg [7:0]  regs [0:7];
-    reg        flag_z, flag_c, flag_n;
+    // P7-g3T（R4 §3）：钉住标志寄存器组，仅为让 P1 结构可观测。
+    //   实测：P1 加 keep(alu_q) 后，综合把 flag_z 复制传播进 br_take 组合锥，
+    //   网表里 `*flag_z*` 命中 0，路径级 slack/级数无法测量。
+    //   flag_c 被 adc9/sbc9 直接读，三个标志一并钉住，避免实现方式不一致。
+    //   只加属性，不改任何逻辑、赋值语句或状态机。
+    (* keep = "true", preserve = "true" *) reg flag_z, flag_c, flag_n;
     reg [15:0] stack [0:63];
     reg [5:0]  sp;
     reg [1:0]  wait_cnt;
