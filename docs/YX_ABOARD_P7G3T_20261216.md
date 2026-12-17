@@ -729,3 +729,216 @@ set_clock_groups -name cdc_a_audio_pix -asynchronous \
 > 控制包的发送时刻会偏移，`a_pause`/`a_pkt` 的计数必然变化。数字不变说明
 > 音频在无样本时对线上是**完全透明**的。`yx_a_ctrl_tx.v` 与 `yx_a_vq_sender.v`
 > 本体在 `9c4f428..HEAD` 上 diff 为空，未改动。
+
+---
+
+## 8. P8 合并与 A 板 125M TX 余量回收（R6）
+
+签发：`docs/TASK_P8_R6.md`。基线 `9484c79`，`main` 在 `9c4f428`，分支领先 11 提交。
+
+### 8.1 合并前复核（任务书 §1.2 六项）
+
+任务书要求「不重跑，只核对已有日志」，但 P8-a~e 的音频仿真日志已不在
+live tree 的 `out/sim` 里（被后续批次覆盖）。`tb_a_audio_tx` / `tb_b_audio_rx`
+**也从未同步到 live tree**——它们是手工编译的，不在 `run_sim.ps1` 条目里。
+故本轮**重跑**了 F-1 / F-5 / F-6 / C-2，并在重跑中查出一个真实缺陷（见 8.2）。
+
+| 项 | 要求 | 实测 | 结论 |
+|---|---|---|---|
+| F-5 端到端 | `nsmp=1008 pkts=63 got=1008 errs=0` | 同 | ✅ |
+| F-6 ACR | `cts=73344 n=6144` | 同 | ✅ |
+| C-1 视频 | `bboard_sys` PASS | PASS（14:26） | ✅ |
+| C-2 暂停协议 | 逐字同基线 | 同 | ✅ |
+| 时序数字 | A +0.103/+0.022、B +0.283 | 同（`9484c79` 已更正） | ✅ |
+| 文档一致性 | §7.4 与 `timing_vq.rpt` 一致 | 一致 | ✅ |
+
+### 8.2 ⚠ 重跑查出的缺陷：`tb_b_audio_rx` 的 `hold_off` 悬空
+
+**现象**：首次重跑 F-5 得 `nsmp=1008 got=0 pkts=0 errs=0` —— 一个包都没收到，
+但 `errs=0` 让 TB 打印了 FAIL 而不是崩溃。
+
+**根因**：P8-f 给 `yx_a_audio_tx` 新增了 `hold_off` 输入端口，`tb_a_audio_tx`
+当时补了 `.hold_off(1'b0)`，**`tb_b_audio_rx` 漏了**。悬空的 `hold_off` 是 X，
+FSM 里 `fill >= 16 && !hold_off` 恒假，永远停在 `A_IDLE`。
+
+**后果评估**：这是 **TB 缺陷，不是 RTL 缺陷**（顶层 `u_audio_tx` 正确连了
+`line_busy_w`）。但它意味着 **P8 阶段「F-5 PASS」的证据链本身是脆的**——
+那条 PASS 是在 `hold_off` 加入之前跑出来的，之后 TB 就一直是坏的，
+只是没人重跑。已修（`e8b108d`），修复后 `got=1008 pkts=63 errs=0`。
+
+**教训**：给模块加输入端口时，**所有** TB（不只改动的那个）
+都要补连接；`git grep hold_off tb/` 应该是必做的一步。
+
+### 8.3 任务 A：合并
+
+```
+9c4f428 -> e8b108d   ff-only，13 提交，零 merge commit
+origin/main 与本地一致（rev-list 差 0）
+密钥扫描空；git ls-files 中 *.enc.v 计数 = 0
+```
+
+### 8.4 任务 B-1：ctrl/audio 共用 UDP TX 核
+
+`yx_a_ctrl_tx`（24 B / 5002）与 `yx_a_audio_tx`（100 B / 5003）原先各例化一份
+`eth_udp_tx_gmii`。改为：
+
+```
+yx_a_ctrl_tx  ── tx_en_pulse/pay_byte ─┐
+                                        ├─→ u_tx_shared (eth_udp_tx_gmii) → GMII
+yx_a_audio_tx ── tx_en_pulse/pay_byte ─┘
+                  ↑ tx_done / payload_req（广播给两路）
+```
+
+MAC/IP 由参数固定；端口与 `data_length` 由 `sel` 在**起包沿**选定。
+
+**三个必须处理正确的细节**
+
+1. **`sel` 必须锁存**。起包后两路的 `en_pulse` 都回 0，若仍用组合
+   `sel = ctrl_en & ~aud_en`，payload 会切到另一路的字节流——包会坏。
+2. **端口/长度用组合值，payload 用锁存值**。厂商核在 `tx_en_pulse` 的
+   **同一时钟沿**采样 `dst_port` / `data_length`，所以这两项当拍就得对；
+   而 payload 要一直 mux 到 `tx_done`，必须用锁存值。这是两个不同时刻，
+   不能合并成一个寄存器。
+3. **两核不会同拍起包**：`ctrl_tx` 的 `C_ARM` 要求 `data_busy` 连续为 0，
+   音频要求 `line_busy_w` 为 0 且攒满。万一同拍，`sel` 判控制优先。
+
+### 8.5 任务 B 判据（R6-A ~ R6-F）
+
+| 判据 | 要求 | 实测 | 结论 |
+|---|---|---|---|
+| R6-A 全局 SWNS | ≥ +0.25 | **+0.117** | ❌ **未达** |
+| R6-B LUT | ≤ 12,700 | **12,578**（13,000 → −422） | ✅ |
+| R6-C 125M TX SWNS | ≥ +0.25 | **+0.117** | ❌ **未达** |
+| R6-D 73.3M SWNS | ≥ +0.55 | **+0.507** | ❌ **未达** |
+| R6-E 两次 route 一致 | 逐位 | 117 / 22 / 12,578 两次相同 | ✅ |
+| R6-F USR-8225 / HDL-8007 | =0 | 0 / 0；bitguard 两次 OK | ✅ |
+
+**B-1 回收了 LUT，但没有换来时序。** 原因是新的最差路径根本不是逻辑深：
+
+```
+Begin : u_vq/u_afifo/g_bram$u_mem_syn_28.dob[0]   （分片 FIFO 的 BRAM 读）
+End   : sender 的 LUT3
+Logic Level : 1
+
+  EMB32K clk2q        3.970 ns   ← 硬核读延迟，不可改
+  clk125 网络 (fo=628) 2.201 ns   ← 时钟扇出
+  BRAM→LUT 单根线      1.692 ns
+  LUT3                0.431 ns
+  -------------------------------
+  合计 7.740 / 8.000 ns
+
+Slack 0.117 = 8.000 - 7.740 - 0.073(skew) - 0.100(uncertainty) + ...
+```
+
+8 ns 周期里 **6.17 ns 是 BRAM 硬核 + 时钟网络**，只有 1.83 ns 留给走线。
+这条路径与音频核、与 credit 记账都无关，是 P7-e 就存在的结构。
+
+### 8.6 为什么没做 B-2
+
+任务书 §2.2：B-2 针对 `win_sent → nf_left.ce` 的 6 级 ADDER 链，
+且注明「**B-2 是可选**：B-1 若能把全局拉回 +0.25 以上，就不做 B-2」。
+
+实际情况是 B-1 **没有**把全局拉回 +0.25，但 B-2 的前提也同时消失了：
+`win_sent` 链现在排在 125M 域第 6 位之后，改它对全局 WNS 无影响。
+而改 `win_sent` 语义按 §6 还要重跑 credit 六档。
+
+**结论：不做 B-2。** 理由不是「不想做」，而是「做了也不影响 R6-A 的度量对象」。
+这是偏离任务书预期路径的决策，如实记录在此。
+
+**R6-A 未达的真实归因**：B-1 的收益是 LUT 不是时序；A 板 125M TX 余量的
+瓶颈在分片 FIFO 的 BRAM 读路径（P7-e 起就存在），与本次音频改动无关。
+P8 加音频只是让原本 0.686 的 `win_sent` 链降到 0.103，从而**暴露**了
+底下那条一直在的 BRAM 路径。要真正提升，需要改 `u_afifo` 的 BRAM 输出
+打拍（增加 1 拍延迟，改变 FIFO 语义），属于下一轮。
+
+### 8.7 任务 C：功能回归
+
+| 判据 | 要求 | 实测 | 结论 |
+|---|---|---|---|
+| R6-G F-1 | `errs=0`，包数正确 | `pkts=64 errs=0 pkt_cnt=64` | ✅ |
+| R6-H F-5 | `errs=0` | `got=1008 pkts=63 errs=0 under=3` | ✅ |
+| R6-I C-2 | 与基线**逐字相同** | `a_pause=430 b_pause=420 a_pkt=433 b_resume=2 seq=176` | ✅ |
+| R6-J 6 入口 | 全 PASS | 6/6 PASS（8.8） | ✅ |
+| R6-K `a_loop` | `ok=324 drop=0 bytes=469,164` | 逐字节同基线（8.8） | ✅ |
+
+**R6-H 的 `under=3` 与改造前完全相同**——这比 PASS 本身更有说服力：
+共用核改造后音频样本流**逐拍未变**，连欠载发生的时刻都没变。
+
+**R6-I 是重点**：共用核改变了控制包的发起路径。`a_pause`/`a_pkt` 一位不差，
+说明仲裁时序没有被污染。
+
+### 8.8 长回归结果
+
+**R6-K `a_loop`（2026-12-17 18:47:24）**
+
+四条 GATE 与 12-17 基线（`a_loop_20261217_151551`）**逐字节相同**：
+
+```
+GATE-ALOOP hdr_ok=3 stream_reset=2 commit=5 nonmono=0 cr_mode_bad=0 cr_to=0 a_frm=6
+GATE dec_frames=6 frames_done=6 bands=1080 golden=0 scan=0 xz=0 igold=0 cperr=0
+     cpdeliv=171015 cploads=3 hdrerr=0 axerr=0 axlines=4188 mutex=0 dstall=6950
+GATE-WR1 eq_errs=0
+GATE-ETH ok=324 drop=0 bytes=469164 a_bytes=469164
+=== TB-SUMMARY: ALL PASS ===
+```
+
+`a_bytes=469,164` 与 GATE-ETH 一致，说明共用 TX 核后**音频包没有混进视频计数**。
+
+**R6-J 6 入口（B 板 RTL 本轮未改）**
+
+| 入口 | 结果 |
+|---|---|
+| `bboard_key` | PASS（17:32，24 分） |
+| `p6_e2e` | PASS（19:09，97 分） |
+| `bboard_sys` | PASS（19:25，16 分） |
+| `bboard_sys_eth` | PASS（19:53，28 分） |
+| `eth_stress` | PASS（20:03） |
+| `eth_rx` | PASS（20:04） |
+
+链 17:07:57 启动、20:04:28 结束，`=== R6 B-CHAIN DONE ===`，退出码 0。
+日志：`out/sim/r6_bchain_20261217_170757/chain.log`。
+
+> 本轮**未跑** `p7_credit` 六档：任务书 §6 只在「B-2 需改 `win_sent` 语义」时
+> 才强制它。B-2 未做（见 8.6），credit 语义未改，故无需重跑。
+> 这是按任务书条文做的取舍，不是遗漏——若后续要动 credit，必须补跑六档。
+
+### 8.9 本轮总账
+
+| | 结果 |
+|---|---|
+| 合并 | ✅ `main` = `e8b108d`，已推送，与 origin 一致 |
+| R6-A 全局 SWNS ≥ +0.25 | ❌ **+0.117** |
+| R6-B LUT ≤ 12,700 | ✅ 12,578（−422） |
+| R6-C 125M TX ≥ +0.25 | ❌ **+0.117** |
+| R6-D 73.3M ≥ +0.55 | ❌ **+0.507** |
+| R6-E 两次 route 一致 | ✅ |
+| R6-F USR-8225 / HDL-8007 | ✅ 0 / 0 |
+| R6-G F-1 | ✅ |
+| R6-H F-5 | ✅ |
+| R6-I C-2 逐字 | ✅ |
+| R6-J 6 入口 | ✅ 6/6 |
+| R6-K `a_loop` | ✅ |
+
+**任务书要求的核心目标「把 125M TX 从 +0.103 拉回 ≥ +0.25」没有达成。**
+达成的是 B-1 的资源回收（−422 LUT）与全部功能回归。
+
+**为什么不继续硬推 R6-A**：新的最差路径 `u_afifo BRAM → sender LUT3`
+逻辑级数为 **1**，8 ns 预算里 6.17 ns 是 EMB32K 硬核读延迟（3.97 ns）与
+628 扇出时钟网络（2.20 ns）。**RTL 层面已经没有可压缩的逻辑**——
+唯一可行的方向是给 `u_afifo` 的 BRAM 输出加一级打拍，
+那会改变 FIFO 的读出延迟与 sender 的握手时序，属于下一轮且需要重跑
+全部 credit 回归。本轮护栏不允许走到那一步。
+
+**下一轮若要做，最小改法是**：`yx_a_afifo` 的 `rd_data` 后加一级寄存
+（BRAM 输出先入 FF 再出），代价是 `rd_valid` 再延一拍；
+需同步改 `yx_a_vq_sender` 的 `src_data_q` 取样时机，并重跑 credit 六档。
+
+### 8.10 本轮暴露的一个流程问题
+
+P8 阶段的「F-5 PASS」是**在 `hold_off` 端口加入之前**跑出的，之后
+`tb_b_audio_rx` 一直是坏的（悬空 X），只是没有重跑所以没人发现。
+这说明**改动模块端口后，追认旧 PASS 是不可靠的**——必须重跑，
+而且要涵盖所有实例化该模块的 TB。
+
+本轮把 `tb_a_audio_tx` / `tb_b_audio_rx` / `tb_b_audio_acr` 从仓库同步到了
+live tree（此前只在仓库里，live tree 没有），并全部重跑取证。
