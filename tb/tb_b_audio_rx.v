@@ -37,6 +37,7 @@ module tb_b_audio_rx;
         .clk_aud (clk_aud), .rst_aud (a_rst),
         .audio_valid (a_valid), .audio_l (a_l), .audio_r (a_r),
         .clk125 (clk125), .rst125 (rst_p), .enable (1'b1),
+        .hold_off (1'b0),           // P8-f 新增端口：本 TB 独占 GMII，不参与仲裁
         .gmii_tx_clk (txclk), .gmii_txd (txd), .gmii_txen (txen),
         .tx_busy (tbusy),
         .pkt_cnt (tx_pkt), .seq_out (tx_seq), .drop_cnt (tx_drop)
