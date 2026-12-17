@@ -145,6 +145,25 @@ module yingxu_vq_board_top #(
 `ifdef USE_ETH
     wire        eth_pause_hold_w;          // P7-g2b：内部 ctrl_rx → hdr_parse
 `endif
+
+    // ---- P8-d：HDMI 音频（A 板经 UDP 5003 送来的 48 kHz 立体声）----
+    //   默认构建（非 USE_ETH）：音频口保持 mute，与本次改动前完全一致。
+    wire        audio_valid_w;
+    wire [23:0] audio_l_w;
+    wire [23:0] audio_r_w;
+    wire        acr_valid_w;
+    wire [19:0] acr_cts_w;
+    wire [19:0] acr_n_w;
+
+`ifndef USE_ETH
+    // 默认构建：音频口保持 mute，与改动前逐位一致
+    assign audio_valid_w = 1'b0;
+    assign audio_l_w     = 24'd0;
+    assign audio_r_w     = 24'd0;
+    assign acr_valid_w   = 1'b0;
+    assign acr_cts_w     = 20'd0;
+    assign acr_n_w       = 20'd0;
+`endif
     wire        eth_rx_clk125_w;           // yx_b_eth_rx 的 125M RX 域时钟
     wire ix_rdy_w;
 
@@ -477,6 +496,40 @@ module yingxu_vq_board_top #(
         .ctrl_resume_cnt(),
         .ctrl_bad_cnt   ()
     );
+
+    // ---- P8-d：UDP 5003 音频接收（与视频 5000 / 控制 5002 并行的第三个核实例）----
+    yx_b_audio_rx #(
+        .LOCAL_PORT (16'd5003),
+        .PAY_LEN    (16'd100)
+    ) u_audio_rx (
+        .rst_n        (rst_n),
+        .gmii_rx_clk  (eth_rxc),
+        .gmii_rxd     (eth_rxd),
+        .gmii_rxdv    (eth_rxdv),
+        .local_mac    (LOCAL_MAC),
+        .local_ip     (LOCAL_IP),
+        .clk_aud      (pixel_clk_w),
+        .rst_aud      (pixel_rst_w),
+        .audio_valid  (audio_valid_w),
+        .audio_l      (audio_l_w),
+        .audio_r      (audio_r_w),
+        .pkt_cnt      (),
+        .underrun_cnt (),
+        .overrun_cnt  (),
+        .bad_cnt      (),
+        .last_seq     (),
+        .level        ()
+    );
+
+    // ---- P8-d：ACR 生成（48 kHz / N=6144 / f_pixel=73.33M → CTS≈73_333）----
+    audio_arc_calculate #(.ACR_N(6144)) u_audio_acr (
+        .I_clk         (pixel_clk_w),
+        .I_rst         (pixel_rst_w),
+        .I_audio_valid (audio_valid_w),
+        .O_acr_valid   (acr_valid_w),
+        .O_acr_cts     (acr_cts_w),
+        .O_acr_n       (acr_n_w)
+    );
 `endif
 
     // P7-g2b：pause_hold 来源——板上取内部 ctrl_rx，仿真取 TB 注入端口
@@ -788,12 +841,12 @@ module yingxu_vq_board_top #(
         .I_axis_s_last      (video_last),
         .I_axis_s_data      (video_data),
         .O_axis_s_ready     (core_ready_w),
-        .I_audio_valid      (1'b0),          // mute
-        .I_audio_left_data  (24'd0),
-        .I_audio_right_data (24'd0),
-        .I_acr_valid        (1'b0),          // mute 无 ACR
-        .I_acr_cts          (20'd0),
-        .I_acr_n            (20'd0),
+        .I_audio_valid      (audio_valid_w), // P8-d：默认 mute（上方 tie-off 0）
+        .I_audio_left_data  (audio_l_w),
+        .I_audio_right_data (audio_r_w),
+        .I_acr_valid        (acr_valid_w),
+        .I_acr_cts          (acr_cts_w),
+        .I_acr_n            (acr_n_w),
         .O_video_locked     (video_locked_w),
         .O_ddc_scl          (tmds_ddc_scl),
         .IO_ddc_sda         (tmds_ddc_sda),
