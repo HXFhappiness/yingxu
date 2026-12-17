@@ -942,3 +942,227 @@ P8 阶段的「F-5 PASS」是**在 `hold_off` 端口加入之前**跑出的，�
 
 本轮把 `tb_a_audio_tx` / `tb_b_audio_rx` / `tb_b_audio_acr` 从仓库同步到了
 live tree（此前只在仓库里，live tree 没有），并全部重跑取证。
+
+---
+
+## 9. R7：A 板 125M TX 余量回收（FIFO 读延迟 +1）——**未达成，已回退**
+
+签发：`docs/TASK_P8_R7.md`（`c5797fa`）。基线 `1098b33`。
+本轮目标：把 125M TX 从 +0.117 拉回 ≥ +0.20。
+
+**结论先行：两个方案都在步 3（`tb_a_link`）失败，按任务书 §6 已回退，
+源码回到 `1098b33` 原样，未产生任何 RTL 改动提交。**
+
+### 9.1 先钉住 FIFO 契约（新增 `tb/tb_a_afifo.v`）
+
+改 BRAM 读延迟之前，先写了一个直接压 FIFO 的单元测试：
+
+| 用例 | 内容 | 基线（`1098b33`） |
+|---|---|---|
+| `MODE=0` | `rd_en` 恒 1，200 / 2000 字节逐一比对 | PASS `errs=0` |
+| `MODE=1` | `rd_en` 随机间歇（约 1/16 概率不读） | PASS `errs=0` |
+
+判据是"读出的字节序列严格等于写入序列"，不检查具体延迟拍数。
+
+**这个 TB 有个致命局限，后面才暴露**：它把 `rd_en` 驱动成 `rd_valid` 的
+组合函数，而真实 sender 的 `src_ready` 有额外的寄存与条件。
+**单元 TB 过，不等于集成过。**
+
+### 9.2 先看清原设计的真实读节奏
+
+用逐拍 trace（`tb/tb_afifo_trace.v`，调试用，未入库回归）看清了
+`1098b33` 上 `u_afifo` 的实际行为：
+
+```
+c8 : rptr=0 dv=1 rd=00  → 消费 mem[0]
+c11: rptr=1 dv=0 rd=00  → 空拍
+c12: rptr=1 dv=0 rd=01  → 空拍（数据已到但 dv=0）
+c13: rptr=1 dv=1 rd=01  → 消费 mem[1]
+```
+
+**`dv` 是 `0,0,1` 三分频**，不是每拍出数。原因在 `rd_more = (wgray_r2 != rgray_nxt)`
+这条格雷比较链——它给每次消费之后留了两拍气泡。
+
+这一点很关键：任务书 §2.2 假设"FIFO 每拍出一字，只晚一拍"，
+**实际原设计本来就有 2/3 的空转**。这也意味着真实吞吐由节拍
+（`CR_PACE_DIV=10` 拍/字节）决定，不靠 FIFO 连续出数。
+
+### 9.3 方案 B（外部 FF）——功能破坏，已回退
+
+改法：BRAM 分支加 `reg [WIDTH-1:0] dob_q; ... assign rd_data = dob_q;`
+（任务书 §2.1 原文写法）。
+
+| 检查 | 结果 |
+|---|---|
+| `tb_a_afifo` MODE=0/1，2000 字节 | **PASS** `errs=0` |
+| 逐拍 trace：`dv=1` 拍数据 | 正确（`rptr` 与 `rd_data` 一一对应） |
+| **`tb_a_link` CREDIT** | **FAIL**（但见 9.3.1：基线也 FAIL，判据不可用） |
+
+`tb_a_link` 实测：
+
+```
+LINK rn=553692 npkt=391 tx_frame=17        ← 源只有 297,989 B / 5 帧
+FAIL: payload byte count == source length
+LINK first_bad=1 exp=58 got=59             ← 第 1 字节起就错
+```
+
+`exp=58`（`'X'`）`got=59`（`'Y'`）——整体错位一格。
+
+#### 9.3.1 ⚠ 归因更正：`tb_a_link` 在 `1098b33` 上本来就是坏的
+
+改完方案 B 后 `tb_a_link` FAIL，我最初把原因记成"`dob_q` 破坏了契约"。
+**回退到 `1098b33` 原样重跑同一个 TB，结果同样是 FAIL：**
+
+```
+LINK rn=3198657 npkt=2211 tx_frame=53      ← 源 297,989 B / 5 帧，10.7 倍
+LINK checks=11 errs=4
+```
+
+数字与 `OUTREG` 版**完全相同**，说明这批 FAIL 与 FIFO 改动无关。
+
+**`tb_a_link` 在 `1098b33` 上就不可用。** 证据链：
+
+- P7-e（2026-12-02）文档记录它是 `LINK checks=11 errs=0` ALL PASS；
+- P7-e2（2026-12-03）给 sender 加了 `restart_hdr`（`PS_DONE` 下见到 `'Y'` 就重开一段），
+  并单独写了 `tb_a_restart` 验证，但 **`tb_a_link` 没跟着更新**；
+- 现在的表现是 sender 在 `PS_DONE` 反复重启（`tx_frame=53` 对期望 5），
+  `rn` 一路涨到 10.7 倍源长。这是 `restart_hdr` 与 TB 源驱动时序不匹配的活锁。
+
+**因此本轮不能用 `tb_a_link` 作为判据。** 改用 `a_loop`（跑完整 `yx_a_vq_top`，
+R6 有逐字节基线 `ok=324 drop=0 bytes=469,164`）来判定 `dob_q` 的安全性。
+
+**`a_loop` 实测定案：`dob_q` 破坏功能。** 2026-12-18 05:31:38：
+
+```
+GATE-ALOOP hdr_ok=1 (want 3) BAD   stream_reset=0 (want 2) BAD
+           commit=1 (want 5) BAD   a_frm=3
+GATE dec_frames=2 (want 6) BAD     golden=3371 (want 0) BAD
+     hdrerr=1 (want 0) BAD         cpdeliv=57005 (want 171015) BAD
+     igold=437 (want 0) BAD
+GATE-ETH ok=324 drop=0 bytes=469164   ← 这一项仍 OK（包数/字节数对）
+=== TB-SUMMARY:     FAIL ===
+```
+
+`GATE-ETH` 全 OK 而 `GATE-ALOOP`/`GATE` 崩——说明**包本身发出去了，但内容被打乱**：
+`hdr_ok=1`（只认出 1 个段头）、`golden=3371`（金标比对 3371 处不符）。
+
+**对照基线（同一代码，仅去掉 `dob_q` 那一行）**：2026-12-18 06:34:28
+
+```
+GATE-ALOOP hdr_ok=3 stream_reset=2 commit=5 ... a_frm=6        ← 全 OK
+GATE       dec_frames=6 golden=0 cpdeliv=171015 hdrerr=0 ...   ← 全 OK
+GATE-ETH   ok=324 drop=0 bytes=469164                          ← 全 OK
+=== TB-SUMMARY: ALL PASS ===
+```
+
+**同一套代码，只差 `dob_q` 一行：基线 PASS、改动 FAIL。**
+两条 GATE 的差异是实测的，不是推断的。
+
+**结论：给 `rd_data` 加任何一级寄存都会破坏 `yx_a_vq_sender` 的字节流契约。**
+这不是 TB 假象，是真实的功能破坏。`a_loop` 是本轮唯一有效的判据。
+
+顺带确认一个**与 FIFO 无关的真实缺陷**：`tb_a_link` 的 `u_dut` 实例没有连接
+P8-f 新增的 `audio_valid/audio_l/audio_r/audio_clk` 四个端口（悬空为 X）。
+把四个端口接死后重跑，数字**一字未变**（`rn=3198657`），
+证明它不是本次 FAIL 的原因，但仍是必须修的真实问题——
+**这已经是同一类错误的第三次**（`tb_b_audio_rx.hold_off`、`tb_a_link.audio_*`）。
+按任务书 §8 的教训，加端口后应 `git grep <port> tb/` 全量检查。
+
+**根因**：`yx_a_vq_sender` 的接口契约是
+`src_data` 必须在 `src_valid && src_ready` 的**同一拍**给出该字节
+（`yx_a_vq_sender.v:95`）。`rd_data` 晚一拍后，这个契约被破坏。
+sender 内部 `src_data_q <= src_data` 的取样点也会拿到旧值。
+
+修它必须动 sender 的取样时机，而任务书 §5 护栏明确"不改 credit 窗口语义、
+分片逻辑、DEGRADED 行为"——`src_data_q` 是数据接收路径，改动面超出护栏。
+
+### 9.4 方案 A（`REGMODE_B`）——参数名不成立，且仿真无法验证
+
+**任务书 §2.1 写的 `.REGMODE_B("REG")` 不是合法取值。**
+查 TD 自带 IP 源码（`TD/IP/depot/AXI_Ethernet_Lite_1.0/.../ram_infer.v:26`、
+`Ascomm_64b66b_1.0/.../asyn_clk_fifo.v:404`），合法值只有：
+
+```verilog
+parameter REGMODE_B = "NOREG" ; //OUTREG, NOREG
+```
+
+按字面写 `"REG"` 不会被识别，等价于不改——**方案 A 的原样写法是空操作**。
+
+改用 `"OUTREG"`（官方意义上的"多一级输出寄存"）后：
+
+| 检查 | 结果 |
+|---|---|
+| `tb_a_afifo` MODE=0/1，2000 字节 | **PASS** |
+| 逐拍 trace | 与 `NOREG` 完全一致 |
+| **`tb_a_link` CREDIT** | **FAIL** |
+
+```
+LINK rn=3198657 npkt=2211 tx_frame=53      ← 源 297,989 B / 5 帧，10 倍超量
+FAIL: run finished / byte count / bytes equal / frame count
+```
+
+**更严重的问题**：`tb/bshims/EG_LOGIC_BRAM.v` 里 `OUTREG` 与 `NOREG` 的
+仿真行为**逐行相同**（都是 `dob <= mem[addrb]`），两者只有 `oceb` 门控的差别。
+也就是说 **仿真根本验证不了 `OUTREG` 是否真的在 TD 里插了一级寄存器**。
+
+这意味着：若 `OUTREG` 在 TD 里真的多了一级读延迟，**硬件上读延迟 +1，
+sender 同样会像方案 B 那样错位，而仿真永远发现不了**。
+这是"仿真通过、上板出错"的最坏情况。因此即便仿真的 link 能过，
+也不能仅凭仿真采用 `OUTREG`。
+
+### 9.5 判据逐条（R7-A ~ R7-G）
+
+| 判据 | 要求 | 结果 |
+|---|---|---|
+| **R7-A** 全局 SWNS | ≥ +0.20 | **未测**（改动在步 3 已回退，未进 TD） |
+| R7-B 全局 HWNS ≥ +0.02 | — | 未测（同上） |
+| **R7-C** 125M TX SWNS | ≥ +0.20 | **未测**（同上） |
+| R7-D LUT | ≤ 12,700 | 保持 12,578（已回退，未变） |
+| R7-E 73.3M | ≥ +0.45 | 保持 +0.507（未变） |
+| R7-F 两次 route 一致 | — | 未测（未进 TD） |
+| R7-G USR-8225/HDL-8007 | =0 | 保持 0（未变） |
+
+**A 板 125M TX 余量仍是 +0.117，与 R6 收口时相同。**
+
+### 9.6 本轮的实际产出
+
+1. **新增 `tb/tb_a_afifo.v`**：直接压 FIFO 读契约的单元测试（两种 `rd_en` 模式），
+   可作为后续任何 FIFO 改动的回归。
+2. **确认了 `REGMODE_B` 的合法取值**：只有 `NOREG` / `OUTREG`，任务书写的
+   `"REG"` 是错的，已在本节记录。
+3. **确认了原 `u_afifo` 的读节奏是 `0,0,1` 三分频**，不是每拍出数。
+   任务书 §2.2 关于"latency +1，吞吐不变"的假设需要修正：
+   加一级延迟进入的是已有气泡，**逻辑时序没变，但 sender 的取样契约变了**。
+4. **定位了这条路走不通的原因（已由 `a_loop` 实证，不是推断）**：
+   `yx_a_vq_sender` 要求 `src_data` 与 `src_valid && src_ready` 同拍。
+   给 `rd_data` 加一级寄存后，`a_loop` 的 `hdr_ok` 从 3 掉到 1、
+   `golden` 从 0 涨到 3371——字节流被打乱。
+   任何给 `rd_data` 加寄存的改法都会破坏它，除非同时改 sender 的
+   `src_data_q` 取样时机——而那是下一轮的事（需改 sender，超出本轮护栏）。
+
+5. **`tb_a_link` 自 P7-e2 起就不可用**（sender 加 `restart_hdr` 后 TB 未更新，
+   在 `PS_DONE` 反复重启，`rn` 涨到源长 10.7 倍）。本轮误把它当判据用了一次，
+   造成一次错误归因，已在本节更正。后续任何 RTL 改动**不应再以 `tb_a_link` 为准**，
+   除非先把该 TB 更新到当前 sender 接口。
+
+### 9.7 建议的下一步（未做，需签发新任务书）
+
+真正能同时满足"加延迟"和"不改 sender 契约"的做法是：
+**在 FIFO 的 rd_data 输出与 sender 之间插一个独立的 1 深寄存器，并把
+`src_ready` 的产生也一并后移**，使 `src_data`/`src_valid`/`src_ready`
+三者保持同拍关系——等价于把 sender 的整个接收端当作下一个 pipeline stage。
+这需要改 sender（超出本轮护栏），且必须重跑 credit 六档与全部长回归。
+
+另一条不碰 FIFO 的路：**降低 clk125 的扇出**（任务书 §2.4 的可选项）。
+R6 实测 `clk125 网络 = 2.201 ns @ fo=628`，若能显著降低扇出，
+余量提升不需要碰 FIFO/Sender 契约。本轮未做（任务书列为可选，且优先级低于主方案）。
+
+### 9.8 残留风险
+
+- **`tb_a_sender` 在当前代码状态下本身是坏的**：它例化的 `yx_a_vq_sender`
+  端口里没有 credit 相关信号，`win_total` 卡在 32768 不再推进，
+  `rn=0`。这是 TB 与 sender 接口长期不同步的历史遗留，**与 R7 改动无关**
+  （本轮未动 sender，也未动该 TB）。若后续要跑任务书 §3 步 2，
+  需先把 `tb_a_sender` 更新到当前 sender 端口。
+- 本轮所有失败结论都基于**单个** `vp_720_5f.yxv2` 流（297,989 B / 5 帧）的
+  `tb_a_link`，未跑 credit 六档与 `a_loop`（因步 3 已失败，按 §6 不得往下走）。
