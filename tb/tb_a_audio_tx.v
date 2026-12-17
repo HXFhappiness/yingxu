@@ -31,16 +31,40 @@ module tb_a_audio_tx;
     wire [15:0] pkt_cnt, drop_cnt;
     wire [7:0]  seq_out;
 
-    yx_a_audio_tx #(.DST_MAC(B_MAC), .DST_IP(B_IP), .DST_PORT(16'd5003),
-                    .SRC_PORT(16'd5003), .TX_GAP(72))
+    // R6-B1：MAX/IP/端口不再由 yx_a_audio_tx 持有，改由本 TB 例化一份核，
+    // 与 yx_a_vq_top 里的 u_tx_shared 同构（dst_port=5003，长度 100）。
+    wire        a_en_pulse, a_done, a_pul_req;
+    wire [7:0]  a_pay_byte;
+
+    yx_a_audio_tx #(.TX_GAP(72), .SMP_PER_PKT(16))
     u_tx (
         .clk_aud (clk_aud), .rst_aud (rst_aud),
         .audio_valid (a_valid), .audio_l (a_l), .audio_r (a_r),
         .clk125 (clk125), .rst125 (rst125), .enable (enable),
         .hold_off (1'b0),
-        .gmii_tx_clk (txclk), .gmii_txd (txd), .gmii_txen (txen),
+        .tx_en_pulse (a_en_pulse), .tx_done (a_done),
+        .payload_req (a_pul_req), .pay_byte (a_pay_byte),
         .tx_busy (busy),
         .pkt_cnt (pkt_cnt), .seq_out (seq_out), .drop_cnt (drop_cnt)
+    );
+
+    eth_udp_tx_gmii u_core (
+        .clk125m        (clk125),
+        .reset_p        (rst125),
+        .tx_en_pulse    (a_en_pulse),
+        .tx_done        (a_done),
+        .dst_mac        (B_MAC),
+        .src_mac        (48'h00_0a_35_01_fe_c0),
+        .dst_ip         (B_IP),
+        .src_ip         (32'hc0_a8_00_02),
+        .dst_port       (16'd5003),
+        .src_port       (16'd5003),
+        .data_length    (16'd100),
+        .payload_req_o  (a_pul_req),
+        .payload_dat_i  (a_pay_byte),
+        .gmii_tx_clk    (txclk),
+        .gmii_txen      (txen),
+        .gmii_txd       (txd)
     );
 
     // ---- GMII 直连 + B 侧同一端口收回 ----

@@ -31,16 +31,39 @@ module tb_b_audio_rx;
     wire [15:0] tx_pkt, tx_drop;
     wire [7:0]  tx_seq;
 
-    yx_a_audio_tx #(.DST_MAC(B_MAC), .DST_IP(B_IP), .DST_PORT(16'd5003),
-                    .SRC_PORT(16'd5003), .TX_GAP(72))
+    // R6-B1：核提到顶层共用后，本 TB 自己例化一份等价的发送核。
+    wire        a_en_pulse, a_done, a_pul_req;
+    wire [7:0]  a_pay_byte;
+
+    yx_a_audio_tx #(.TX_GAP(72), .SMP_PER_PKT(16))
     u_tx (
         .clk_aud (clk_aud), .rst_aud (a_rst),
         .audio_valid (a_valid), .audio_l (a_l), .audio_r (a_r),
         .clk125 (clk125), .rst125 (rst_p), .enable (1'b1),
         .hold_off (1'b0),           // P8-f 新增端口：本 TB 独占 GMII，不参与仲裁
-        .gmii_tx_clk (txclk), .gmii_txd (txd), .gmii_txen (txen),
+        .tx_en_pulse (a_en_pulse), .tx_done (a_done),
+        .payload_req (a_pul_req), .pay_byte (a_pay_byte),
         .tx_busy (tbusy),
         .pkt_cnt (tx_pkt), .seq_out (tx_seq), .drop_cnt (tx_drop)
+    );
+
+    eth_udp_tx_gmii u_core (
+        .clk125m        (clk125),
+        .reset_p        (rst_p),
+        .tx_en_pulse    (a_en_pulse),
+        .tx_done        (a_done),
+        .dst_mac        (B_MAC),
+        .src_mac        (48'h00_0a_35_01_fe_c0),
+        .dst_ip         (B_IP),
+        .src_ip         (32'hc0_a8_00_02),
+        .dst_port       (16'd5003),
+        .src_port       (16'd5003),
+        .data_length    (16'd100),
+        .payload_req_o  (a_pul_req),
+        .payload_dat_i  (a_pay_byte),
+        .gmii_tx_clk    (txclk),
+        .gmii_txen      (txen),
+        .gmii_txd       (txd)
     );
 
     // ---- 被测：B 侧接收 ----

@@ -25,12 +25,8 @@
 //   gmii_txen = ctrl_txen | data_txen;  gmii_txd = ctrl_txen ? ctrl_txd : data_txd
 //   两个核各自独立，互斥由 ctrl_busy（接 sender）保证。
 module yx_a_ctrl_tx #(
-    parameter [47:0] DST_MAC  = 48'h00_0a_35_02_00_01,   // 板 B
-    parameter [31:0] DST_IP   = 32'hc0_a8_00_64,
-    parameter [15:0] DST_PORT = 16'd5002,
-    parameter [47:0] SRC_MAC  = 48'h00_0a_35_01_fe_c0,   // 板 A
-    parameter [31:0] SRC_IP   = 32'hc0_a8_00_02,
-    parameter [15:0] SRC_PORT = 16'd5002,
+    // R6-B1 之后 MAC/IP/端口参数移到了 yx_a_vq_top 的共用核上，
+    // 本模块只负责「决定何时发 PAUSE/RESUME + 生成 24 B 载荷」。
     parameter integer REPEAT_CYC = 1_250_000,            // 10 ms @125 MHz
     parameter integer CTL_GAP    = 72,                   // > 厂商 64 拍 TX_DELAY
     // 起包前要求数据侧连续 quiet 的拍数。必须大于"分片之间的正常间隙"
@@ -47,10 +43,13 @@ module yx_a_ctrl_tx #(
     input  wire        data_busy,       // 数据发送器非空（含包间隔）
     input  wire        buf_empty,       // 分片 FIFO 已排空
 
-    // ---- 控制核 GMII（由 top 与数据 GMII 整包 mux）----
-    output wire        gmii_tx_clk,
-    output wire [7:0]  gmii_txd,
-    output wire        gmii_txen,
+    // ---- 共用 UDP 发送核接口（R6-B1）----
+    //   P7-g2b 时本模块自带一份 eth_udp_tx_gmii；R6 把它提到 yx_a_vq_top 与
+    //   yx_a_audio_tx 共用一份。GMII 由 top 统一 mux，本模块不再驱动线路。
+    output reg         tx_en_pulse,     // → 共用核：起包
+    input  wire        tx_done,         // ← 共用核：整包发完
+    input  wire        payload_req,     // ← 共用核：请求下一字节
+    output wire [7:0]  pay_byte,        // → 共用核：当前字节
     output wire        ctrl_busy,       // 接 sender：1 = 控制包占用 GMII
 
     // ---- 观测 ----
@@ -80,7 +79,6 @@ module yx_a_ctrl_tx #(
 
     reg [2:0]  st;
     reg        armed;
-    reg        tx_en_pulse;
     reg [1:0]  pkt_type;
     reg [1:0]  pending;                 // 0=无 1=PAUSE 2=RESUME
     reg [15:0] data_idle_cnt;           // PAUSE 用：排空 + 静默
@@ -91,21 +89,20 @@ module yx_a_ctrl_tx #(
     reg [5:0]  pay_idx;
     reg [1:0]  send_type;
     reg [7:0]  send_seq;
-    wire       tx_done;
-    wire       payload_req;
 
     // ---- payload 字节（只有 5/6 两个字节随包变化）----
-    reg [7:0] pay_byte;
+    reg [7:0] pay_byte_r;
+    assign pay_byte = pay_byte_r;
     always @(*) begin
         case (pay_idx[4:0])
-            5'd0:    pay_byte = 8'h59;              // 'Y'
-            5'd1:    pay_byte = 8'h58;              // 'X'
-            5'd2:    pay_byte = 8'h50;              // 'P'
-            5'd3:    pay_byte = 8'h43;              // 'C'
-            5'd4:    pay_byte = 8'h01;              // ver
-            5'd5:    pay_byte = {6'b0, send_type};
-            5'd6:    pay_byte = send_seq;
-            default: pay_byte = 8'h00;
+            5'd0:    pay_byte_r = 8'h59;              // 'Y'
+            5'd1:    pay_byte_r = 8'h58;              // 'X'
+            5'd2:    pay_byte_r = 8'h50;              // 'P'
+            5'd3:    pay_byte_r = 8'h43;              // 'C'
+            5'd4:    pay_byte_r = 8'h01;              // ver
+            5'd5:    pay_byte_r = {6'b0, send_type};
+            5'd6:    pay_byte_r = send_seq;
+            default: pay_byte_r = 8'h00;
         endcase
     end
 
@@ -240,27 +237,4 @@ module yx_a_ctrl_tx #(
     // 控制包占用 GMII：armed（含起包前一拍）/ 发完后的 CTL_GAP
     assign ctrl_busy = armed | tx_en_pulse | (st != C_IDLE);
 
-    // =========================================================================
-    // 厂商发送核
-    // =========================================================================
-    wire [15:0] pkt_len = 16'd24;
-
-    eth_udp_tx_gmii u_tx (
-        .clk125m        (clk125),
-        .reset_p        (rst_p),
-        .tx_en_pulse    (tx_en_pulse),
-        .tx_done        (tx_done),
-        .dst_mac        (DST_MAC),
-        .src_mac        (SRC_MAC),
-        .dst_ip         (DST_IP),
-        .src_ip         (SRC_IP),
-        .dst_port       (DST_PORT),
-        .src_port       (SRC_PORT),
-        .data_length    (pkt_len),
-        .payload_req_o  (payload_req),
-        .payload_dat_i  (pay_byte),
-        .gmii_tx_clk    (gmii_tx_clk),
-        .gmii_txen      (gmii_txen),
-        .gmii_txd       (gmii_txd)
-    );
 endmodule

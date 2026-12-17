@@ -21,12 +21,8 @@
 //   注意 FIFO 里存的是"样本"，不是打包好的字节——打包在 125M 侧按需取。
 // =============================================================================
 module yx_a_audio_tx #(
-    parameter [47:0] DST_MAC  = 48'h00_0a_35_02_00_01,   // 板 B
-    parameter [31:0] DST_IP   = 32'hc0_a8_00_64,
-    parameter [15:0] DST_PORT = 16'd5003,
-    parameter [47:0] SRC_MAC  = 48'h00_0a_35_01_fe_c0,   // 板 A
-    parameter [31:0] SRC_IP   = 32'hc0_a8_00_02,
-    parameter [15:0] SRC_PORT = 16'd5003,
+    // R6-B1 之后 MAC/IP/端口参数移到了 yx_a_vq_top 的共用核上，
+    // 本模块只负责「攒样本 + 打包字节」。保留 SMP_PER_PKT 决定包长。
     // 厂商核 tx_done 之后还有 64 拍 TX_DELAY 才回 IDLE，必须等过这段时间
     parameter integer TX_GAP  = 72,
     // 一个包装多少样本（固定 16 → 负载 96 B + 包头 4 B = 100 B）
@@ -48,11 +44,15 @@ module yx_a_audio_tx #(
     input  wire        enable,          // 0 = 不发（构建/负对照用）
     input  wire        hold_off,        // 1 = 线路被别的流占用，本拍不得起包
 
-    // ---- 厂商 UDP 发送核（整包由 top 与视频/控制 GMII mux）----
-    output wire        gmii_tx_clk,
-    output wire [7:0]  gmii_txd,
-    output wire        gmii_txen,
-    output wire        tx_busy,         // 1 = 本模块正在占用 GMII
+    // ---- 共用 UDP 发送核接口（R6-B1）----
+    //   P8-f 时本模块自带一份 eth_udp_tx_gmii；R6 把它提到 yx_a_vq_top 与
+    //   yx_a_ctrl_tx 共用一份，省掉整套 MAC/IP/UDP 头生成 + CRC32。
+    //   核的 kmii 输出由 top 统一 mux，本模块不再直接驱动 GMII。
+    output reg         tx_en_pulse,     // → 共用核：起包
+    input  wire        tx_done,         // ← 共用核：整包发完
+    input  wire        payload_req,     // ← 共用核：请求下一字节
+    output wire [7:0]  pay_byte,        // → 共用核：当前字节
+    output wire        tx_busy,         // 1 = 本模块正在占用发送通路
 
     // ---- 观测 ----
     output reg  [15:0] pkt_cnt,         // 已发音频包数
@@ -134,10 +134,6 @@ module yx_a_audio_tx #(
     reg  [7:0]  pay_idx;        // 当前输出字节序号 0..99
     reg  [7:0]  cur_seq;
 
-    reg  [7:0]  pay_byte;
-    reg         tx_en_pulse;
-    wire        tx_done;
-    wire        payload_req;
     reg  [15:0] gap_cnt;
 
     localparam [15:0] PKT_LEN = 16'd100;
@@ -146,30 +142,33 @@ module yx_a_audio_tx #(
     //   byte b (>=4): idx = b-4; smp = idx/6; off = idx%6; 0..2 = L 小端, 3..5 = R 小端
     integer bi;
     reg [7:0] bidx;
+    reg [7:0] pay_byte_r;
     always @(*) begin
         bi    = 0;
         bidx  = 8'd0;
-        pay_byte = 8'h00;
+        pay_byte_r = 8'h00;
         if (pay_idx < 8'd4) begin
             case (pay_idx)
-            8'd0: pay_byte = 8'h59;              // 'Y'
-            8'd1: pay_byte = 8'h58;              // 'X'
-            8'd2: pay_byte = 8'h41;              // 'A'
-            default: pay_byte = cur_seq;         // seq
+            8'd0: pay_byte_r = 8'h59;            // 'Y'
+            8'd1: pay_byte_r = 8'h58;            // 'X'
+            8'd2: pay_byte_r = 8'h41;            // 'A'
+            default: pay_byte_r = cur_seq;       // seq
             endcase
         end else begin
             bi   = (pay_idx - 8'd4) / 6;
             bidx = (pay_idx - 8'd4) % 6;
             case (bidx)
-            8'd0: pay_byte = pkt_buf[bi][7:0];      // L[7:0]
-            8'd1: pay_byte = pkt_buf[bi][15:8];     // L[15:8]
-            8'd2: pay_byte = pkt_buf[bi][23:16];    // L[23:16]
-            8'd3: pay_byte = pkt_buf[bi][31:24];    // R[7:0]
-            8'd4: pay_byte = pkt_buf[bi][39:32];    // R[15:8]
-            default: pay_byte = pkt_buf[bi][47:40]; // R[23:16]
+            8'd0: pay_byte_r = pkt_buf[bi][7:0];      // L[7:0]
+            8'd1: pay_byte_r = pkt_buf[bi][15:8];     // L[15:8]
+            8'd2: pay_byte_r = pkt_buf[bi][23:16];    // L[23:16]
+            8'd3: pay_byte_r = pkt_buf[bi][31:24];    // R[7:0]
+            8'd4: pay_byte_r = pkt_buf[bi][39:32];    // R[15:8]
+            default: pay_byte_r = pkt_buf[bi][47:40]; // R[23:16]
             endcase
         end
     end
+
+    assign pay_byte = pay_byte_r;
 
     // 读 FIFO：只在攒包阶段取
     always @(*) begin
@@ -244,24 +243,5 @@ module yx_a_audio_tx #(
     end
 
     assign tx_busy = (st != A_IDLE) || tx_en_pulse;
-
-    eth_udp_tx_gmii u_tx (
-        .clk125m        (clk125),
-        .reset_p        (rst125),
-        .tx_en_pulse    (tx_en_pulse),
-        .tx_done        (tx_done),
-        .dst_mac        (DST_MAC),
-        .src_mac        (SRC_MAC),
-        .dst_ip         (DST_IP),
-        .src_ip         (SRC_IP),
-        .dst_port       (DST_PORT),
-        .src_port       (SRC_PORT),
-        .data_length    (PKT_LEN),
-        .payload_req_o  (payload_req),
-        .payload_dat_i  (pay_byte),
-        .gmii_tx_clk    (gmii_tx_clk),
-        .gmii_txen      (gmii_txen),
-        .gmii_txd       (gmii_txd)
-    );
 
 endmodule

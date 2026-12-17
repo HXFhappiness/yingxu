@@ -413,8 +413,8 @@ module yx_a_vq_top #(
     //   控制包优先：ctrl_busy（armed|tx_en_pulse|st!=IDLE）接 sender，
     //   sender 在 S_IDLE 见到 ctrl_busy 就让路；ctrl_tx 只在 data_busy
     //   （tx_busy）连续 4 拍为 0 时起包。两核互斥，线上无重叠。
-    wire [7:0]  snd_txd, ctl_txd, aud_txd;
-    wire        snd_txen, ctl_txen, aud_txen;
+    wire [7:0]  snd_txd;
+    wire        snd_txen;
     wire        ctrl_busy_w;            // 控制核占用（→ sender）
     wire        snd_tx_busy_w;          // 数据核非空（→ ctrl_tx）
     wire        snd_buf_empty_w;        // 分片 FIFO 排空（→ ctrl_tx）
@@ -426,10 +426,70 @@ module yx_a_vq_top #(
     //   · 音频让路条件：控制占用或视频占用
     //   · 视频让路条件：控制占用或音频占用（都接到 sender 的 ctrl_busy）
     //   · 控制让路条件：视频非空或音频占用（接到 ctrl_tx 的 data_busy）
-    assign gmii_txd  = ctl_txen ? ctl_txd : (aud_txen ? aud_txd : snd_txd);
-    assign gmii_txen = ctl_txen | aud_txen | snd_txen;
+    //
+    //   R6-B1：控制核与音频核**共用一份** eth_udp_tx_gmii（u_tx_shared）。
+    //   两核各自输出 tx_en_pulse / pay_byte，核的 tx_done / payload_req
+    //   同时广播给两核（只有正在发的那一路会响应），MAC/IP/端口/长度
+    //   由 u_tx_sel 预选。视频 sender 仍走自己独立的 TX 核（本轮不动）。
+    assign gmii_txd  = utx_txen ? utx_txd : snd_txd;
+    assign gmii_txen = utx_txen | snd_txen;
 
     wire line_busy_w = ctrl_busy_w | snd_tx_busy_w;   // 音频的让路条件
+
+    // ---- 共用发送核的起包仲裁 ----
+    //   两核不会同一拍起包：ctrl_tx 的 C_ARM 只在 data_busy（视频|音频）为 0
+    //   时拉 tx_en_pulse；音频只在 line_busy_w（控制|视频）为 0 且攒满时起包。
+    //   ctrl_en_pulse 在 C_ARM 里由 tx_en_pulse 单拍给出，若同拍音频也起包
+    //   则控制优先（与 P8 的优先级一致），音频这一拍被丢弃、下一拍重试。
+    wire [7:0]  utx_txd;                // 共用 TX 核的 GMII 输出（→ 视频 mux）
+    wire        utx_txen;
+    wire        ctrl_en_pulse;
+    wire [7:0]  ctl_pay_byte;
+    wire        aud_en_pulse;
+    wire [7:0]  aud_pay_byte;
+    wire        shared_tx_done;
+    wire        shared_pul_req;
+
+    wire sel_ctrl_now = ctrl_en_pulse & ~aud_en_pulse;
+
+    // ★ sel 必须在**起包那一拍**锁存：payload 要 mux 到 tx_done，
+    //   而起包后两路 en_pulse 都回 0，若仍用组合 sel 会切到另一路的字节流。
+    reg        sel_ctrl_q;
+    wire       tx_en_shared = ctrl_en_pulse | aud_en_pulse;
+
+    //   核在 tx_en_pulse 同沿采样 → 端口/长度用**组合值**（当拍就对）；
+    //   payload 要 mux 到 tx_done → 用**锁存值**。
+    wire [15:0] tx_len_now   = sel_ctrl_now ? 16'd24   : 16'd100;
+    wire [15:0] tx_dport_now = sel_ctrl_now ? 16'd5002 : 16'd5003;
+
+    always @(posedge clk125 or posedge rst_p) begin
+        if (rst_p) begin
+            sel_ctrl_q  <= 1'b0;
+        end else if (tx_en_shared) begin
+            sel_ctrl_q  <= sel_ctrl_now;
+        end
+    end
+
+    wire [7:0] tx_pay_shared = sel_ctrl_q ? ctl_pay_byte : aud_pay_byte;
+
+    eth_udp_tx_gmii u_tx_shared (
+        .clk125m        (clk125),
+        .reset_p        (rst_p),
+        .tx_en_pulse    (tx_en_shared),
+        .tx_done        (shared_tx_done),
+        .dst_mac        (DST_MAC),
+        .src_mac        (SRC_MAC),
+        .dst_ip         (DST_IP),
+        .src_ip         (SRC_IP),
+        .dst_port       (tx_dport_now),
+        .src_port       (tx_dport_now),
+        .data_length    (tx_len_now),
+        .payload_req_o  (shared_pul_req),
+        .payload_dat_i  (tx_pay_shared),
+        .gmii_tx_clk    (gmii_tx_clk),
+        .gmii_txen      (utx_txen),
+        .gmii_txd       (utx_txd)
+    );
 
     // 用户暂停：clk50（播放器）→ 125M 两级同步
     reg  [1:0] paused_ff;
@@ -439,12 +499,7 @@ module yx_a_vq_top #(
     wire paused_125 = paused_ff[1];
 
     yx_a_ctrl_tx #(
-        .DST_MAC  (DST_MAC),
-        .DST_IP   (DST_IP),
-        .DST_PORT (16'd5002),
-        .SRC_MAC  (SRC_MAC),
-        .SRC_IP   (SRC_IP),
-        .SRC_PORT (16'd5002)
+        .REPEAT_CYC (1_250_000)
     ) u_ctrl_tx (
         .clk125        (clk125),
         .rst_p         (rst_p),
@@ -452,9 +507,10 @@ module yx_a_vq_top #(
         .enable        (ctrl_en),
         .data_busy     (snd_tx_busy_w | aud_busy_w),
         .buf_empty     (snd_buf_empty_w),
-        .gmii_tx_clk   (),
-        .gmii_txd      (ctl_txd),
-        .gmii_txen     (ctl_txen),
+        .tx_en_pulse   (ctrl_en_pulse),
+        .tx_done       (shared_tx_done),
+        .payload_req   (shared_pul_req),
+        .pay_byte      (ctl_pay_byte),
         .ctrl_busy     (ctrl_busy_w),
         .ctrl_pkt_cnt  (dbg_ctrl_pkt_cnt),
         .ctrl_seq      (),
@@ -464,12 +520,8 @@ module yx_a_vq_top #(
 
     // ---- P8：音频发送核（UDP 5003）----
     yx_a_audio_tx #(
-        .DST_MAC  (DST_MAC),
-        .DST_IP   (DST_IP),
-        .DST_PORT (16'd5003),
-        .SRC_MAC  (SRC_MAC),
-        .SRC_IP   (SRC_IP),
-        .SRC_PORT (16'd5003)
+        .TX_GAP      (72),
+        .SMP_PER_PKT (16)
     ) u_audio_tx (
         .clk_aud      (audio_clk),      // 73.33M 音频域
         .rst_aud      (rst_p),
@@ -480,9 +532,10 @@ module yx_a_vq_top #(
         .rst125       (rst_p),
         .enable       (ctrl_en),        // 与控制包同一开关（NO_CTRL 负对照一并生效）
         .hold_off     (line_busy_w),
-        .gmii_tx_clk  (),
-        .gmii_txd     (aud_txd),
-        .gmii_txen    (aud_txen),
+        .tx_en_pulse  (aud_en_pulse),
+        .tx_done      (shared_tx_done),
+        .payload_req  (shared_pul_req),
+        .pay_byte     (aud_pay_byte),
         .tx_busy      (aud_busy_w),
         .pkt_cnt      (),
         .seq_out      (),

@@ -30,18 +30,41 @@ module tb_pause_proto;
     wire [15:0] ctl_pkt_cnt, ctl_pause_cnt, ctl_resume_cnt;
     wire [7:0]  ctl_seq;
 
+    // R6-B1：核提到顶层共用后，本 TB 自己例化一份（24 B / 5002）。
+    wire        ctl_en_pulse, ctl_done, ctl_pul_req;
+    wire [7:0]  ctl_pay_byte;
+
     yx_a_ctrl_tx #(
-        .DST_MAC  (B_MAC), .DST_IP (B_IP), .DST_PORT (16'd5002),
-        .SRC_MAC  (A_MAC), .SRC_IP (A_IP), .SRC_PORT (16'd5002),
-        .REPEAT_CYC (2_000),         // 16 us @125M（单元测试缩短；板上默认 10 ms）
-        .CTL_GAP    (72)
+        .REPEAT_CYC (2_000)          // 16 us @125M（单元测试缩短；板上默认 10 ms）
     ) u_tx (
         .clk125 (clk), .rst_p (rst_p),
         .paused (paused), .enable (enable), .data_busy (data_busy),
-        .gmii_tx_clk (ctl_clk), .gmii_txd (ctl_txd), .gmii_txen (ctl_txen),
+        .buf_empty (1'b1),           // R6-B1：单元测试里无分片 FIFO，视为已排空
+        .tx_en_pulse (ctl_en_pulse), .tx_done (ctl_done),
+        .payload_req (ctl_pul_req), .pay_byte (ctl_pay_byte),
         .ctrl_busy (ctrl_busy),
         .ctrl_pkt_cnt (ctl_pkt_cnt), .ctrl_seq (ctl_seq),
         .pause_tx_cnt (ctl_pause_cnt), .resume_tx_cnt (ctl_resume_cnt)
+    );
+
+    // R6-B1：核提到顶层共用后，本 TB 自己例化一份（24 B / 5002）。
+    eth_udp_tx_gmii u_core (
+        .clk125m        (clk),
+        .reset_p        (rst_p),
+        .tx_en_pulse    (ctl_en_pulse),
+        .tx_done        (ctl_done),
+        .dst_mac        (B_MAC),
+        .src_mac        (A_MAC),
+        .dst_ip         (B_IP),
+        .src_ip         (A_IP),
+        .dst_port       (16'd5002),
+        .src_port       (16'd5002),
+        .data_length    (16'd24),
+        .payload_req_o  (ctl_pul_req),
+        .payload_dat_i  (ctl_pay_byte),
+        .gmii_tx_clk    (ctl_clk),
+        .gmii_txen      (ctl_txen),
+        .gmii_txd       (ctl_txd)
     );
 
     // ---------------- GMII 丢弃闸门 ----------------
