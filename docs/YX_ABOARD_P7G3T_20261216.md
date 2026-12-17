@@ -467,9 +467,12 @@ R4 改为：先完整打印 `get_pins -hier` 的原始返回，再对**每个原
    （`f7b7a91`）、修 `tb_cart_soc` 两处失效（`6b2da88`）、P1 判零下移（`bca4900`）、
    双 keep 属性（`54f6eac`）。
 
-3. **最终状态**：SWNS/HWNS **0.000 / 0.000、0 违例**；LUT **12,482**（+109）；
-   REG 6,823；BRAM32K **4/16**；BRAM9K 27；DSP 3；IO 124；73.3M 域最差 **+0.686**；
-   `USR-8225=0`、`HDL-8007=0`；功能 `COSIM: MATCH 3887` + `PONG PASS`。
+3. **最终状态**（P7-g3T 收口时点，即 `9c4f428`）：SWNS/HWNS **0.000 / 0.000、0 违例**；
+   LUT **12,482**（+109）；REG 6,823；BRAM32K **4/16**；BRAM9K 27；DSP 3；IO 124；
+   73.3M 域最差 **+0.686**；`USR-8225=0`、`HDL-8007=0`；
+   功能 `COSIM: MATCH 3887` + `PONG PASS`。
+   > **P8 之后已变化**：A 板 LUT 13,000（+518）、SWNS +0.103、HWNS +0.022、
+   > 全局最差域转为 125M TX。引用 A 板当前数字请用 §7.4，不要用本节。
 
 4. **证伪记录**：`bca4900` 的「11 级降 2 级、LUT −22」**已证伪**——综合把 `alu_q`
    retiming 吸收（route 后 `*alu_q*` 0 引脚），−22 来自逻辑复用而非判零链变短。
@@ -539,7 +542,7 @@ CTS       = 自上次 ACR 起累计的像素时钟数 ≈ 73_333
 | 项 | P7-g3T 基线 | P8 加音频 | 判据 |
 |---|---|---|---|
 | LUT | 5,463 | **5,486（+23）** | ≤ +1200 ✅ |
-| SWNS | +0.194 | **0.000（0 违例）** | setup 全正 ✅ |
+| SWNS | +0.194 | **+0.283（0 违例）** | setup 全正 ✅ |
 | HWNS | −2.564 | **−2.564** | 不恶化 ✅（T-2 允许 hold blocked） |
 | BRAM32K | 4/16 | 4/16 | ✅ |
 | IO | 25 | 25 | ✅ |
@@ -594,10 +597,10 @@ CTS       = 自上次 ACR 起累计的像素时钟数 ≈ 73_333
 | C-2 暂停协议 | PASS（逐字同基线） |
 | C-3 A 本地 HDMI 音频 | 未受影响（只在 `A_valid/A_left/A_right` 旁取一份信号，混音逻辑未改） |
 | C-4 默认构建不变 | PASS |
-| T-1 A SWNS/HWNS ≥0、0 违例、LUT ≤+600 | PASS（0.000/0.000，+518） |
-| T-2 B setup 全正、RGMII RX hold | setup PASS；hold **blocked**（已知项，未恶化） |
+| T-1 A SWNS/HWNS ≥0、0 违例、LUT ≤+600 | PASS（**+0.103 / +0.022**，+518） |
+| T-2 B setup 全正、RGMII RX hold | setup PASS（**+0.283**）；hold **blocked**（−2.564，已知项，未恶化） |
 | T-3 USR-8225/HDL-8007 = 0 | PASS（两者均 0） |
-| T-4 同网表两次 route 一致 | PASS（LUT 13,000、SWNS 0.000 两次相同） |
+| T-4 同网表两次 route 一致 | PASS（LUT 13,000、SWNS +0.103 两次相同） |
 
 **最终声明（不得回避）**
 
@@ -664,7 +667,11 @@ set_clock_groups -name cdc_a_audio_pix -asynchronous \
     -group [get_clocks {*design_top_wrapper/U_pll*clkc[1]}]
 ```
 
-改后 **`SWNS: 0.000 / HWNS: 0.000`，0 违例**。同类问题在 P7-g3T 的
+改后 **`SWNS: +0.103 / HWNS: +0.022`，0 违例**（最终 `timing_vq.rpt`，2026-12-17 15:37）。
+> 注：`73_a_route_p8c.log` 尾部出现的 `SWNS −613 / FEP 28` 是 **opt 阶段**的中间数据，
+> 不是 route 后结果；引用一律以 `timing_vq.rpt` 的 Global 行为准。
+
+同类问题在 P7-g3T 的
 `set_clock_groups` 上已出现过一次（`*design_top_wrapper/U_pll*clkc[1]`），
 **凡是 TD 时钟名带总线的，一律用 glob，不写完整层次路径。**
 
@@ -673,9 +680,13 @@ set_clock_groups -name cdc_a_audio_pix -asynchronous \
 | 项 | P7-g3T 基线 | P8-f 加音频 | P8 任务书上限 | 结论 |
 |---|---|---|---|---|
 | LUT | 12,482 | **13,000（+518）** | ≤ +600 | ✅ 在预算内 |
-| SWNS | +0.610 | **0.000（0 违例）** | ≥ 0 | ✅ |
-| HWNS | 0.000 | **0.000** | ≥ 0 | ✅ |
-| 最差路径 | — | `U_video_source_test/S_x_reg[2] → U_sprite/ovl_syn_40.dia[5]` +0.610 ns | — | 非音频路径 |
+| SWNS | +0.610 | **+0.103（0 违例）** | ≥ 0 | ✅ 但余量仅 0.103 ns |
+| HWNS | 0.000 | **+0.022** | ≥ 0 | ✅ |
+| 最差路径 | — | `U_video_source_test/S_x_reg[2] → U_sprite/ovl_syn_40.dia[5]` +0.610 ns（73.3M 域） | — | 非音频路径 |
+| 全局最差域 | 73.3M | **125M TX（clk2）** | — | 音频 TX 核引入后转移 |
+
+> **125M TX 余量从 +0.610 掉到 +0.103**：新加的 `yx_a_audio_tx`（含 UDP TX 核）就在
+> 这个域，是主因。仍为正、无违例，但只剩 0.1 ns，是本轮之后 A 板最紧的位置。
 
 > **口径说明**：R4 时期提到的「+300」是给 CPU 路径优化定的内部目标；
 > P8 任务书 §3.5 给 A 板上限是 **≤ +600 LUT**。以任务书为准：+518 通过。
