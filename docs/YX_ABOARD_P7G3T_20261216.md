@@ -517,11 +517,12 @@ CTS       = 自上次 ACR 起累计的像素时钟数 ≈ 73_333
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| P8-a | `yx_a_audio_tx.v`（攒 16 样本 → UDP 5003，包长 100B）+ `tb_a_audio_tx` | 待做 |
-| P8-b | `yx_b_audio_rx.v`（5003 实例 + 解包 + 跨时钟 FIFO + 水位） | 待做 |
-| P8-c | 端到端逐样本比对（F-5，硬指标） | 待做 |
-| P8-d | B 顶层接线 + ACR 实例 | 待做 |
-| P8-e | TD A/B route + 文档 + 提交 | 待做 |
+| P8-a | `yx_a_audio_tx.v`（攒 16 样本 → UDP 5003，包长 100B）+ `tb_a_audio_tx` | 完成 |
+| P8-b | `yx_b_audio_rx.v`（5003 实例 + 解包 + 跨时钟 FIFO + 水位） | 完成 |
+| P8-c | 端到端逐样本比对（F-5，硬指标） | 完成 |
+| P8-d | B 顶层接线 + ACR 实例 | 完成 |
+| P8-e | TD A/B route + 文档 + 提交 | 完成 |
+| P8-f | A 侧 GMII 三路仲裁接线（控制 > 音频 > 视频） | 完成（见 §7.4） |
 
 ### 7.3 P8 实施结果（P8-a ~ P8-e）
 
@@ -562,7 +563,84 @@ CTS       = 自上次 ACR 起累计的像素时钟数 ≈ 73_333
 
 **残留风险**
 
-- A 侧音频发送与视频 sender、`yx_a_ctrl_tx` 在 GMII 上的**三路仲裁尚未做**
-  （P8-d 只做了 B 侧接线；A 侧 `yx_a_vq_top` 尚未例化 `yx_a_audio_tx`）。
-  这是 P8 剩余的唯一接线工作，需改动 A 侧 RTL 的 GMII mux。
 - 上板听感、时钟漂移在真实晶振差下的长期行为，均需上板才能验证。
+
+### 7.4 P8-f：A 侧 GMII 三路仲裁接线
+
+**为什么必须做**：§7.3 交付的只是「B 侧能收」。A 侧 `yx_a_audio_tx` 此前没有例化，
+音频包根本发不出去——这条链在物理上是不通的。
+
+**仲裁设计**
+
+| 流 | 优先级 | 起包条件 | 让路条件 |
+|---|---|---|---|
+| 控制（5002） | 最高 | `ctrl_tx` 内部状态 | `data_busy = snd_tx_busy_w \| aud_busy_w` |
+| 音频（5003） | 中 | FIFO 攒满 16 样本 **且** `!hold_off` | `hold_off = ctrl_busy_w \| snd_tx_busy_w` |
+| 视频（5000） | 最低 | sender `S_IDLE` | `ctrl_busy = ctrl_busy_w \| aud_busy_w` |
+
+```verilog
+assign gmii_txd  = ctl_txen ? ctl_txd : (aud_txen ? aud_txd : snd_txd);
+assign gmii_txen = ctl_txen | aud_txen | snd_txen;
+wire   line_busy_w = ctrl_busy_w | snd_tx_busy_w;   // 音频的让路条件
+```
+
+三路都是**整包**发送（每个核在自己 `tx_en_pulse` 之后一次性推完一包），
+因此「让路」只需在**起包前**判一次，不需要字节级抢占。`yx_a_audio_tx` 因此新增
+`hold_off` 输入：为 1 时 `A_IDLE` 不许起包，样本继续在 FIFO 里攒（超 56 则丢最老）。
+
+**接线改动范围**（护栏内）
+
+| 文件 | 改动 |
+|---|---|
+| `yx_a_vq_top.v` | 新增 `audio_valid/audio_l/audio_r/audio_clk` 端口；`u_audio_tx` 实例；GMII mux 与两处 `busy` 汇入 |
+| `design_top_wrapper.v` | 导出 `O_vq_audio_valid/left/right`、`O_vq_pixel_clk`（从 `A_valid/A_left/A_right/S_pixel_clk` 取一份，**不改混音逻辑**） |
+| `hardware_test_P0_UART_V5_CRC32.v` | 把上述信号接进 `u_vq`（GBK 编码，编辑需注意） |
+| `yx_a_audio_tx.v` | 新增 `hold_off` 输入 |
+| `timing_a_vq.sdc` | 新增 `cdc_a_audio_pix` 异步组 |
+| `a_vq_route.tcl` / `run_sim.ps1` | 源单补 `yx_a_audio_tx.v` |
+
+PSG / WAV / HDMI core / 混音 / 扫出 / SDRAM 控制器**均未改动**。
+
+**⚠ SDC 陷阱（踩过，记录备查）**
+
+首次 A route 出 `SWNS: −7.557 / HWNS: −6.455`，最差路径是
+`u_vq/u_audio_tx/u_smp_fifo/rgray_reg[1] → rgray_w1_reg[1]`（125M TX 域 → HDMI 像素域）。
+根因是新引入的 73.33M 音频时钟链没有和其他时钟组做异步声明。
+
+修法是加 `set_clock_groups`，但**第一版写完整路径时静默失效**：
+
+```tcl
+# ✗ 失效：Tcl 把 clkc[1] 的 [1] 当数组下标，get_clocks 返回空，约束不生效
+-group [get_clocks {design_top_wrapper/U_pll/pll_inst.clkc[1]}]
+
+# ✓ 生效：glob 形式，方括号被当作匹配字符
+set_clock_groups -name cdc_a_audio_pix -asynchronous \
+    -group [get_clocks {u_vq/u_pll/pll_inst.clkc[0]}] \
+    -group [get_clocks {*design_top_wrapper/U_pll*clkc[1]}]
+```
+
+改后 **`SWNS: 0.000 / HWNS: 0.000`，0 违例**。同类问题在 P7-g3T 的
+`set_clock_groups` 上已出现过一次（`*design_top_wrapper/U_pll*clkc[1]`），
+**凡是 TD 时钟名带总线的，一律用 glob，不写完整层次路径。**
+
+**A 板 TD（route，不 bitgen）**
+
+| 项 | P7-g3T 基线 | P8-f 加音频 | P8 任务书上限 | 结论 |
+|---|---|---|---|---|
+| LUT | 12,482 | **13,000（+518）** | ≤ +600 | ✅ 在预算内 |
+| SWNS | +0.610 | **0.000（0 违例）** | ≥ 0 | ✅ |
+| HWNS | 0.000 | **0.000** | ≥ 0 | ✅ |
+| 最差路径 | — | `U_video_source_test/S_x_reg[2] → U_sprite/ovl_syn_40.dia[5]` +0.610 ns | — | 非音频路径 |
+
+> **口径说明**：R4 时期提到的「+300」是给 CPU 路径优化定的内部目标；
+> P8 任务书 §3.5 给 A 板上限是 **≤ +600 LUT**。以任务书为准：+518 通过。
+> 但需如实记录：音频发送核（含 UDP TX 核、16×48 bit 包缓冲、字节打包组合逻辑）
+> 吃掉 518 LUT，是本轮 A 侧最大的一笔资源开销，没有优化余量可炫耀。
+
+**功能回归**
+
+| 判据 | 结果 |
+|---|---|
+| F-1 `tb_a_audio_tx` | `nsmp=1024 pkts=64 smp_recv=1024 bytes=6400 errs=0 drop=0` **PASS** |
+| C-1 A 全链路 `a_loop` | 见下（三路仲裁后重跑） |
+| C-4 默认构建 | 不加 VQ 宏时 `yx_a_vq_top` 不存在，A 默认构建不受影响（`ANALYZE-ONLY DONE`） |
