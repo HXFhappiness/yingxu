@@ -306,6 +306,67 @@ after = P1 版 CPU。日志：`out/atd_g3t/{10_route_base,11_route_p1,12_route_p
 
 ---
 
+## 4.4 R4：测量修正与 keep 版量化
+
+### 4.4.1 测量方法修正（R3 探针有 bug）
+
+R3 用 `regexp {\.d\[[01]\]$}` 过滤端点，**按推测的后缀匹配，把候选过滤成 0**。
+R4 改为：先完整打印 `get_pins -hier` 的原始返回，再对**每个原始 pin** 试
+`report_timing -to`，成功的留下、失败的删除。
+
+修正后的实测：
+
+| 网表 | `*flag_z*` | `*alu_q*` | `*wb_data*` 含 `[7]` |
+|---|---|---|---|
+| 基线 HEAD CPU（route 后） | 64 | —（未引入） | 有 |
+| P1 + keep(alu_q) | **0** | 132 | 1536 |
+| P1 + keep(alu_q) + keep(flag_z/c/n) | **0** | 132 | — |
+
+### 4.4.2 §3 触发：钉住标志寄存器组
+
+按 §3.2 只加属性、不改逻辑：
+
+```verilog
+(* keep = "true", preserve = "true" *) reg flag_z, flag_c, flag_n;
+```
+
+| 项 | 结果 |
+|---|---|
+| `tb_yx8_cosim` | **`COSIM: MATCH - 3887 instructions zero-diff`** |
+| `tb_cart_soc`(pong) | **`PONG PASS`** |
+| LUT | **12,482**（基线 12,373，+109 ≤ +300 ✓） |
+| REG | 6,823 |
+| BRAM32K / BRAM9K / IO | 4/16 · 27 · 124（不变） |
+| 全局 SWNS / HWNS | **0.000 / 0.000，0 违例** |
+| USR-8225 / HDL-8007 | 0 / 0 |
+
+### 4.4.3 R4 判据
+
+| 判据 | 结论 |
+|---|---|
+| R4-A P-1 在 base 与 keep 版都有 slack/级数/Delay | **未达成**：keep 版 `*flag_z*` 命中 0，P-1 端点不存在 |
+| R4-B keep 版 P-1 级数 ≤9 | **未测到**，不声明 |
+| R4-C keep 版 P-1 slack ≥ +0.25 | **未测到**，不声明 |
+| R4-D keep 版 73.3M 域最差不劣于基线 +0.521 | **PASS**：+0.686（`U_video_source_test/S_x_reg[1]` → `U_sprite/bm_row_r_reg[13]`） |
+| R4-E 全局 SWNS ≥0、HWNS ≥0、0 违例 | **PASS**：0.000 / 0.000 / 0 违例 |
+
+**结论（按 §3.4 停止）**：即便同时 keep `alu_q` 与 `flag_z/c/n`，综合后网表里仍无
+`flag_z`——该标志被复制传播进 `br_take` 组合锥，寄存器实体被消除。
+**P-1 的路径级 slack/级数无法量化，R4-B/R4-C 不得声明达标。**
+按 §3.4 不追加 `dont_touch` 等更强约束。
+
+### 4.4.4 三套构建最终对照
+
+| 项 | 基线 | P1 无 keep | P1 双 keep（当前） |
+|---|---|---|---|
+| SWNS / HWNS | −0.012 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
+| 73.3M 域最差 | +0.521 | +0.592 | **+0.686** |
+| LUT | 12,373 | 12,351 | **12,482（+109）** |
+| REG | 6,821 | 6,808 | 6,823 |
+| flag_z 引脚 | 64 | 0 | 0 |
+
+---
+
 ## 5. 残留风险
 
 - B 板 hold 的 blocked 结论依赖两份缺失的 PHY 数据；拿到 RTL8211F-CG datasheet 后

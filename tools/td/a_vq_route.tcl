@@ -113,32 +113,38 @@ step timing    { update_timing -mode final }
 if {[info exists ::env(PATH_RPT)] && $::env(PATH_RPT) ne ""} {
     set tag $::env(PATH_RPT)
     step pathrpt {
-        # 端点：flag_z 被实现为 LE（LUT+FF 合并），FF 的 D 脚名为 *.d[0]/d[1]
-        set eps [get_pins -hier *flag_z*]
-        set cand {}
-        foreach p $eps {
-            if {[regexp {\.d\[[01]\]$} $p]} { lappend cand $p }
+        # P7-g3T（R4）：不许猜引脚名后缀。先完整打印原始列表，再逐 pin 试报告，
+        # 成功的留下、失败的删掉，避免几十个空报告灌满目录。
+        if {![info exists ::env(PATH_CAP)]} { set cap 24 } else { set cap $::env(PATH_CAP) }
+        foreach {nm pat} {flagz *flag_z* aluq *alu_q* wb7 *wb_data*} {
+            set ps [get_pins -hier $pat]
+            if {$nm eq "wb7"} {
+                set keep {}
+                foreach p $ps { if {[regexp {wb_data\[7\]} $p]} { lappend keep $p } }
+                set ps $keep
+            }
+            puts "### RAW($tag/$nm) n=[llength $ps]"
+            foreach p $ps { puts "###   $nm $p" }
+            set ok 0
+            set i 0
+            foreach p $ps {
+                incr i
+                if {$i > $cap} break
+                set f $out/path_${tag}_${nm}_$i.rpt
+                set rc [catch { report_timing -to $p -file $f } e]
+                if {$rc == 0 && [file exists $f] && [file size $f] > 0} {
+                    incr ok
+                    puts "### OK($tag/$nm) $i pin=$p file=[file tail $f] size=[file size $f]"
+                } else {
+                    catch { file delete -force $f }
+                    puts "### NO($tag/$nm) $i pin=$p rc=$rc $e"
+                }
+            }
+            puts "### OK($tag/$nm) tried=[expr {min($i,[llength $ps])}] ok=$ok"
         }
-        puts "### RPT($tag) flagz_pins=[llength $eps] d_pins=[llength $cand]"
-        puts "### RPT($tag) cand: $cand"
-        set i 0
-        foreach p $cand {
-            incr i
-            set rc [catch { report_timing -to $p -file $out/path_${tag}_flagz_$i.rpt } e]
-            puts "### RPT($tag) flagz_$i rc=$rc pin=$p $e"
-        }
-        # P-2：基线里实际出现的那条（端点 wb_data[7] 附近）
-        set wb {}
-        foreach p [get_pins -hier *wb_data*] {
-            if {[regexp {wb_data\[7\]} $p] && [regexp {\.d\[[01]\]$} $p]} { lappend wb $p }
-        }
-        puts "### RPT($tag) wb7_pins=[llength $wb]"
-        if {[llength $wb]} {
-            set rc [catch { report_timing -to [lindex $wb 0] -file $out/path_${tag}_wb7.rpt } e]
-            puts "### RPT($tag) wb7 rc=$rc $e"
-        }
-        # P-3 存在性：alu_q 是否还在网表里
-        puts "### RPT($tag) aluq_pins=[llength [get_pins -hier *alu_q*]]"
+        # 73.3M 域最差（keep 版必补）
+        set rc [catch { report_timing_summary -file $out/path_${tag}_summary.rpt } e]
+        puts "### RPT($tag) summary rc=$rc $e"
     }
 }
 step sum       { report_timing_summary -file $out/timing_vq.rpt }
