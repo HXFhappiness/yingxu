@@ -44,6 +44,8 @@ module tb_a_sender;
     wire [15:0] tx_pkt_cnt;
     wire [15:0] tx_short_cnt;
     wire [15:0] tx_frame_cnt;
+    wire        tx_busy, buf_empty, cr_timeout_seen;   // ★ R8：新增端口对应信号
+    wire [1:0]  cr_mode;
 
     yx_a_vq_sender #(
         .T_KEY_CYC   (T_KEY_CYC),
@@ -62,7 +64,18 @@ module tb_a_sender;
         .tx_byte_cnt  (tx_byte_cnt),
         .tx_pkt_cnt   (tx_pkt_cnt),
         .tx_short_cnt (tx_short_cnt),
-        .tx_frame_cnt (tx_frame_cnt)
+        .tx_frame_cnt (tx_frame_cnt),
+        // ★ R8：P7-g2b / P7-b 新增端口必须接死。悬空 → src_paused=X
+        //   让 src_ready 变 X，源驱动卡死（实测 rn=0、sp 不动）。
+        //   本 TB 测的是无 credit、无暂停的单段发送路径。
+        .src_paused   (1'b0),
+        .ctrl_busy    (1'b0),
+        .tx_busy      (tx_busy),
+        .buf_empty    (buf_empty),
+        .cr_update    (1'b0),
+        .cr_room      (16'd0),
+        .cr_timeout_seen(cr_timeout_seen),
+        .cr_mode      (cr_mode)
     );
 
     // ================= 源驱动：握手拍预取下一字节 =================

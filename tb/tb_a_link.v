@@ -126,17 +126,29 @@ module tb_a_link;
         .phy_cfg_skip (phy_cfg_skip),
         .phy_rxcr_r   (phy_rxcr),
         .dbg_gmii_txd (dbg_txd),
-        .dbg_gmii_txen(dbg_txen)
+        .dbg_gmii_txen(dbg_txen),
+        // ★ R8：P8-f 新增的音频端口必须接死。悬空会让 u_audio_tx 的
+        //   audio_valid/clk 变 X，经 line_busy_w 干扰视频发送。
+        //   本 TB 不测音频：audio_valid 恒 0 → 永远攒不满 → 对线上完全透明。
+        .audio_valid  (1'b0),
+        .audio_l      (24'd0),
+        .audio_r      (24'd0),
+        .audio_clk    (clk125)
     );
 
     // ---- 源驱动：50M 域，握手拍预取下一字节 ----
     integer sp;
+    reg     src_done = 1'b0;        // ★ R8：源已送完（原逻辑会在 mem_valid 拉低后
+                                    //   重生 smem[0]，形成无限重播 → rn 涨 10.7 倍）
     always @(posedge clk50) begin
         if (!rst_n) begin
             sp        <= 0;
             mem_valid <= 1'b0;
             mem_data  <= 8'd0;
+            src_done  <= 1'b0;
         end else if (slen == 0) begin
+            mem_valid <= 1'b0;
+        end else if (src_done) begin
             mem_valid <= 1'b0;
         end else if (!mem_valid) begin
             mem_data  <= smem[0];
@@ -148,6 +160,7 @@ module tb_a_link;
                 sp       <= sp + 1;
             end else begin
                 mem_valid <= 1'b0;
+                src_done  <= 1'b1;      // ★ R8：源只送一遍，不许绕回
             end
         end
     end
