@@ -205,7 +205,16 @@ module yx_a_vq_top #(
     assign src_ready    = (SRC_DIR != 0) ? pl_src_ready : !fifo_wr_full;
 
     // 读侧：125M 域，FWFT —— rd_valid=1 时 rd_data 就是当前字节。
-    assign fifo_rd_en = fifo_rd_valid && snd_src_ready;
+    // ★ R8：rd_en 不再由 sender 的 src_ready 驱动，改由预取缓冲的 in_ready 驱动。
+    //   afifo → u_prefetch → sender。sender 从 LUTRAM 组合读，
+    //   「BRAM clk2q → sender 组合锥」那条 7.74 ns 的路径被切成两段。
+    wire [7:0]  pfd_data;
+    wire        pfd_valid;
+    wire        pfd_ready;
+    wire [5:0]  pfd_level;
+    wire [15:0] pfd_ovf;
+
+    assign fifo_rd_en = fifo_rd_valid && pfd_ready;
 
     yx_a_afifo #(.WIDTH(8), .AW(14), .BRAM(1)) u_afifo (
         .wr_rst (rst50),
@@ -220,6 +229,22 @@ module yx_a_vq_top #(
         .rd_data(fifo_rd_data),
         .rd_valid(fifo_rd_valid),
         .rd_empty(fifo_rd_empty)
+    );
+
+    // ---- R8：LUTRAM 预取缓冲（32×8），把 BRAM 读与 sender 组合锥分开 ----
+    //   ★ 必须是分布式 RAM（异步读）。改成同步读会被 TD 推成 BRAM 或加一级
+    //     寄存器，两者都会把 3.97 ns 的 clk2q 又带回 sender 那一侧。
+    yx_a_prefetch #(.AW(5)) u_prefetch (
+        .clk          (clk125),
+        .rst_n        (~rst_p),
+        .in_data      (fifo_rd_data),
+        .in_valid     (fifo_rd_valid),
+        .in_ready     (pfd_ready),
+        .out_data     (pfd_data),
+        .out_valid    (pfd_valid),
+        .out_ready    (snd_src_ready),
+        .level        (pfd_level),
+        .overflow_cnt (pfd_ovf)
     );
 
     // =====================================================================
@@ -567,8 +592,8 @@ module yx_a_vq_top #(
     ) u_sender (
         .clk125         (clk125),
         .rst_p          (rst_p),
-        .src_valid      (fifo_rd_valid),
-        .src_data       (fifo_rd_data),
+        .src_valid      (pfd_valid),     // R8：经 LUTRAM 预取缓冲
+        .src_data       (pfd_data),      // R8：LUTRAM 组合读，与 src_valid 同拍
         .src_ready      (snd_src_ready),
         .gmii_tx_clk    (gmii_tx_clk),
         .gmii_txd       (snd_txd),

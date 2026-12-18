@@ -77,6 +77,7 @@ set srcs [list \
     $root/src/user_source/hdl_source/media/vp/yx_a_vq_sender.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_ctrl_tx.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_audio_tx.v \
+    $root/src/user_source/hdl_source/media/vp/yx_a_prefetch.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_credit_rx.v \
     $root/src/user_source/hdl_source/media/vp/yx_a_credit_cdc.v \
     $root/src/user_source/hdl_source/media/vp/yx_b_mdio.v \
