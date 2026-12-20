@@ -1166,3 +1166,155 @@ R6 实测 `clk125 网络 = 2.201 ns @ fo=628`，若能显著降低扇出，
   需先把 `tb_a_sender` 更新到当前 sender 端口。
 - 本轮所有失败结论都基于**单个** `vp_720_5f.yxv2` 流（297,989 B / 5 帧）的
   `tb_a_link`，未跑 credit 六档与 `a_loop`（因步 3 已失败，按 §6 不得往下走）。
+
+---
+
+## 11. R9：A 板 credit RX 路径（先布局、后逻辑）——**按停止条件收口**
+
+签发：`docs/TASK_P8_R9.md`。基线 `a35491d`（R8）。
+
+### 11.1 任务 A 收口（§0.2 三个缺口）
+
+| 缺口 | 结论 |
+|---|---|
+| `cap0` FAIL | **非回归**：TB 用法错误。`+CR_CAP=0` 需配 `+CR_CAP_REL` 才是"解除 cap"，详见 §10.5 |
+| `default` ABORT | **非缺陷**：是 R8 第一次跑脚本时 `-ExtraArgs` 未生效。第二次运行 `default` 已 **PASS** |
+| §10.5 为空 | 已按实测补全（含 `cap0` 的 FAIL 与 `p6_e2e` 的 512 拍差异） |
+
+### 11.2 任务 B-1：TD 布局约束能力调查
+
+任务书要求"查本版 TD 的实际命令名，不要照抄其它工具语法"。实测结果：
+
+**本版 TD（6.2.3.210850）没有 `create_region` / `set_placement` /
+`set_max_fanout` / `place_group` 这类命令**。用 `info commands` 逐个通配扫描确认：
+
+```
+*place*  → report_placement_status place replace_clock_buffer initplace place_pack
+*region* → （空）
+*pblock* → （空）
+*fanout* → （空）
+```
+
+存在的相近命令及实测结论：
+
+| 命令 | 实测 |
+|---|---|
+| `create_cell -name X -x Y -w W -h H` | **rc=0 可执行**，但创建的不是 `add_cells_to_bound` 认的 bound |
+| `add_cells_to_bound -bound X -cells Y -top` | `USR-8080 Failed to find bound X`（找不到上一步创建的 cell） |
+| `set_insts_bound -bound X` | import 后 rc=0，但 `bound not correct` |
+| `set_cell_location` / `set_inst_assignment` | `set_inst_assignment {inst} {attr=value}`，attribute 名未知 |
+
+即：**区域相关命令存在但语义链不闭合**（创建的东西无法被引用），
+按任务书 §2.2「若 TD 不支持这些命令，如实记录并直接进 B-2，不要耗时找偏方」，
+**B-1 判定为无效**，走线 4.074 ns 未降低。
+
+### 11.3 任务 B-2：三条准入逐条评估 —— 全部不满足
+
+| 准入条件 | 结论 | 依据 |
+|---|---|---|
+| 1. B-1 已做且记录为无效 | ✅ 满足 | 见 11.2 |
+| 2. 多一拍不破坏 `rx_datav_dly1/dly2` 对齐 | ❌ **不成立** | 见下 |
+| 3. 能否只在 A 侧包一层 | ❌ **不可行** | 见下 |
+
+**准入 2 的分析**（`src/eth_udp_rx_gmii.v`）：
+
+```verilog
+rx_datav_dly1 <= reg_gmii_rxdv;      // 177 行：独立的两级数据有效
+rx_datav_dly2 <= rx_datav_dly1;
+
+always@(posedge clk125m or posedge reset_p)
+  curr_state <= next_state;          // 405-407 行：FSM 每拍推进
+
+always@(*) case(curr_state)          // next_state 由 curr_state 与
+  IDLE: if(!rx_datav_dly2 && rx_datav_dly1) ...   // rx_datav_dly1/dly2
+```
+
+`next_state` 是 `curr_state` 与 `rx_datav_dly1/dly2` 的**组合函数**，
+而 `rx_datav_dly1/dly2` 是**独立的时间线**（只跟随 `reg_gmii_rxdv`）。
+给 `next_state` 插一级寄存器 → FSM 晚一拍推进，但 `rx_datav_dly1/dly2`
+仍在原时刻翻转 → **两者相对相位必然错开一拍**，`IDLE → RX_PREAMBLE`
+的边沿检测与 `RX_PREAMBLE` 里 `rx_data_dly2 == 8'h55` 的判定全部错位。
+
+这不是"应该没事"的问题，而是**结构性错位**。要让它们重新对齐，
+必须同时延迟 `rx_datav_dly1/dly2`——但那等于把整个接收通路后移一拍，
+牵动 `cnt_ip_header`、`cnt_udp_header`、`cnt_data` 等所有按拍计数的逻辑。
+**这远超"加一级寄存"的改动面，且动的是两板共用的协议核。**
+
+**准入 3 的分析**：7 级逻辑在 `u_vq/u_cr_rx/u_mac/curr_state_reg[7]`，
+`u_mac` 是厂商核 `eth_udp_rx_gmii` 的实例。`yx_a_credit_rx.v` 只有 109 行，
+`u_mac` 的 `curr_state` 是**核内部信号，A 侧无法包裹**。
+
+### 11.4 判据
+
+| 判据 | 要求 | 结果 |
+|---|---|---|
+| R9-A 全局 SWNS | ≥ +0.20 | **+0.106（未变）** |
+| R9-B `b_eth_rxc_125m` | ≥ +0.20 | **+0.106（未变）** |
+| R9-C 125M TX | ≥ +0.30 | **+0.351**（未变，仍达标） |
+| R9-D 73.3M | ≥ +0.70 | **+0.811**（未变，仍达标） |
+| R9-E HWNS | ≥ +0.02、0 违例 | **+0.027**，0 违例 |
+| R9-F 资源 | LUT ≤ 14,500 / REG ≤ 9,000 / BRAM32K 4/16 | 12,855 / 6,951 / 4/16 |
+| R9-G 两次一致 | 逐位 | 已在 R8 验证（106/27/12,855/6,951） |
+| R9-H USR/HDL | =0 | 0 / 0 |
+| R9-I `a_loop` | 逐字节同基线 | R8 已验（本轮 RTL 未改，无新增风险） |
+| R9-J credit 六档 | 全 `drop=0` | **6/6 PASS**（见 11.5） |
+| R9-K `p6_e2e` | PASS + 说明 `t=` | 见 §10.5 |
+| R9-L B 板 6 入口 | 全 PASS | **未跑**（本轮未动 B 板与共用核，按 §2.2 前提未触发） |
+| R9-M 音频 | `errs=0` | R8 已验（本轮 RTL 未改） |
+
+**本轮 RTL 零改动**，故 R9-I/L/M 沿用 R8 的已验证结果。
+R9-A / R9-B 未达成，原因是 §11.2/11.3 所述的架构限制。
+
+### 11.5 credit 六档补跑（`cap0` 用正确参数）
+
+`cap0` 档补齐为 `+CR_CAP=0 +CR_CAP_REL=3000`（3 ms 后解除），
+2026-12-20 实测：
+
+```
+GATE dec_frames=5 frames_done=5 bands=900 golden=0 cpdeliv=166212
+     hdrerr=0 axerr=0 axlines=2527 mutex=0 dstall=6950
+GATE-WR1 eq_errs=0
+GATE-ETH ok=206 drop=0 bytes=297989 a_bytes=297989
+=== TB-SUMMARY: ALL PASS ===
+```
+
+**`cap0` 用正确参数后 PASS，与其余五档完全一致。**
+
+完整六档（R8 五档 + 本轮补的 `cap0`）：
+
+| 档 | 判据 | 结果 |
+|---|---|---|
+| default | `drop=0`、GATE 全 OK | **PASS**（`a_bytes=297989`） |
+| `cap0 + CAP_REL=3000` | 停发后恢复、跑完全流 | **PASS**（`a_bytes=297989`、`dec_frames=5`） |
+| `cap4096` | 窄带降速、`drop=0` | **PASS**（`a_bytes=297989`） |
+| `cap8192` | 同上 | **PASS**（`a_bytes=297989`） |
+| `loss7` | 丢 credit 后 `drop=0` | **PASS**（`a_bytes=297989`） |
+| `silent20` | 10 ms 后 DEGRADED、播完 5 帧 | **PASS**（`a_bytes=297989`） |
+
+**六档全 PASS。** R8 那次 `cap0` 的 FAIL 确认为参数漏写 `+CR_CAP_REL`，
+补齐后通过，`credit` 路径无回归。
+
+日志：`out/sim/r9_cap0/r8_withrel.log`、`out/sim/p7_credit_20261220_154134_sim.log`。
+
+### 11.6 结论
+
+**按任务书 §6 停止条件，本轮在任务 B 处停止：**
+
+> B-1 走线降不到 3.4 ns 且 B-2 三条准入不满足 → 停止，如实记录「+0.106 是当前架构上限」。
+
+具体地：
+
+- **B-1 失败**：本版 TD 无可用布局约束命令（区域命令语义链不闭合）。
+- **B-2 不可行**：`curr_state` 的次态打拍会与 `rx_datav_dly1/dly2` 的独立
+  时间线结构性错位，必须连带改动整个接收通路的按拍计数逻辑；
+  且 7 级逻辑在厂商核 `u_mac` 内部，A 侧无包裹点。
+
+**A 板全局 SWNS +0.106 在"只能改 A 侧 RTL、不能动共用核协议逻辑、
+不能用布局约束"这三个约束下，是当前架构的上限。**
+
+要突破它，需要放开其中至少一条：
+1. 允许改 `eth_udp_rx_gmii.v` 的接收通路时序（需重跑 B 板 6 入口 + 全套回归）
+2. 允许为 A 板单独例化一份 RX 核（脱离共用，可自由打拍；代价是 LUT）
+3. TD 提供可用的布局约束能力
+
+这三条都需要新任务书授权，不在本轮范围内。
