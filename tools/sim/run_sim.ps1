@@ -52,7 +52,9 @@ param(
     [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3', 'a_soak', 'a_soak_720', 'a_soak_10', 'a_soak_bad', 'a_soak_3x2', 'a_loop_gapneg',
                      'a_soak_p1ms', 'a_soak_p20ms', 'a_soak_p100ms', 'a_soak_hdr', 'a_soak_key', 'a_soak_noc')]
     [string]$Entry,
-    [switch]$CompileOnly
+    [switch]$CompileOnly,
+    # R8：追加 plusargs（credit 六档用它切 +CR_CAP / +CR_LOSS / +CR_SILENT）
+    [string[]]$ExtraArgs = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -631,6 +633,7 @@ if ($CompileOnly) { exit 0 }
 # ============================ 运行 ============================
 $simArg = $VvpPath
 foreach ($p in $Cfg.PlusArgs) { $simArg += (' ' + $p) }
+foreach ($p in $ExtraArgs)    { $simArg += (' ' + $p) }   # R8：额外 plusargs
 cmd /c ($VVP + ' ' + $simArg + ' > ' + $SimLog + ' 2>&1')
 $simRc = $LASTEXITCODE
 
