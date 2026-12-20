@@ -1,0 +1,400 @@
+================================================================================
+ 映序 (YingXu) 项目交接书
+ 日期       : 2026-12-20
+ 仓库       : https://github.com/HXFhappiness/yingxu
+ 分支/HEAD  : main / 2cca3fa（已推送，工作区干净）
+ 活树       : C:\Users\HXF\Desktop\YX（无 .git，TD 脚本与仿真脚本实际读这里）
+================================================================================
+
+【一句话现状】
+双板 FPGA 复古主机：A 板（YX-8 CPU/SD/VQ 发送/以太网/音频源）与 B 板（VQ 解码/
+SDRAM 帧缓存/720p60 HDMI/音频出口）。两块板 TD route 均 0 setup 违例；全功能
+仿真回归通过；HDMI 音频链路已打通（是否出声尚未上板验证）；上板验证全部冻结。
+
+
+--------------------------------------------------------------------------------
+0. 历史沿革（简版；细节见 docs/ 下各期文档）
+--------------------------------------------------------------------------------
+  阶段 A  初赛冻结（~2026-10-31）
+    目标: 单板（A 板）多媒体游戏机 —— YX-8 8 位 CPU + 自研汇编器/模拟器 +
+    金标协同仿真；SD 卡扇区级读取；BMP 照片、WAV 音乐、PSG 音效、两款卡带
+    游戏、硬件射击游戏。全链路用国产 EG4S20 + 国产 TD 工具链。
+    冻结固件: release/RELEASE_g32_FROZEN_20261031.bit
+    旧交接文档: docs/HANDOFF_FULL.md（2026-10-31 版，其中仓库名写作
+    HXFhappiness/yingxu-fpga（私有）已过时；以本文件为准）
+
+  阶段 B  双板 VQ 视频链路（2026-11 ~ 2026-12-04）
+    B 板：P3 扫描出/双窗口、P4 以太网入口、P5 时序与 PHY/MDIO、P6 端到端、
+          P7 信用流控与节拍、P7C 板级、P7D 播放器与索引/缓冲
+    A 板：P7-e / P7-e2（yx_a_vq_top、a_link、a_loop 环回三圈）
+    控制：P7-g2b 暂停/恢复协议（UDP 5002、B 看门狗冻结、A 源暂停）
+    P7-g2b 收口提交 2cea13b —— 本文件所述工作的起点
+    参考文档: docs/YX_ABOARD_P7G2_SOAK_20261204.md 等
+
+  阶段 C  本轮（2026-12-16 ~ 2026-12-20，35 个提交，详见 §11）
+    P7-g3T（P0/P1）时序收口 + P8 HDMI 音频 + R6 合并/TX 核共用 +
+    R7 FIFO 读延迟（失败回退）+ R8 LUTRAM 预取 + R9 收口
+    结果汇总见本文件 §3；逐轮细节见 docs/YX_ABOARD_P7G3T_20261216.md §0~§13
+
+  注意: 阶段 B 记录的 A 板时序/LUT（如「LUT 13,803 / SWNS +0.170」）是在漂移
+    活树上产出的，已作废。统一 repo 源码集的实测起点为 LUT 12,373 / SWNS -0.012。
+
+
+--------------------------------------------------------------------------------
+1. 项目与仓库
+--------------------------------------------------------------------------------
+1.1 双板分工
+  A 板（AC201 底板 + AC601 核心，EG4S20BG256）
+     - YX-8 8 位游戏 CPU（yx8_cpu.v）、卡带加载（yx8_cart_soc.v）
+     - SD 卡 SPI 扇区级读取（sd_stream_reader.v / sd_multi_reader.v）
+     - VQ/YXV2 发送链路：SD → yx_a_afifo(BRAM) → yx_a_prefetch(LUTRAM)
+       → yx_a_vq_sender(125M TX) → UDP 5000
+     - credit 接收（yx_a_credit_rx.v，端口 5001）
+     - 暂停/恢复控制发送（yx_a_ctrl_tx.v，端口 5002）
+     - 音频：PSG 音效 + WAV 播放器（48kHz 24bit 立体声，73.33M 域）
+       → 本地 HDMI core + yx_a_audio_tx（UDP 5003）
+     - MDIO/PHY
+  B 板（AC601 核心）
+     - 以太网接收多端口结构：5000 视频（yx_b_eth_rx 主实例）、5002 控制
+       （yx_b_ctrl_rx）、5003 音频（yx_b_audio_rx）
+     - 视频管线：yx_b_hdr_parse → yx_vp_ixdec → yx_vp_ixbuf → yx_vp_band
+       → SDRAM → yx_b_scanout → HDMI core（加密核，不可仿真）
+     - 音频：解包 + 跨时钟 FIFO + 水位管理 + audio_arc_calculate(ACR)
+     - credit 发送（yx_b_credit_tx.v，端口 5001）
+
+1.2 仓库与目录
+  仓库地址 : https://github.com/HXFhappiness/yingxu
+  本地仓库 : D:\yingxu-repo
+  活树     : C:\Users\HXF\Desktop\YX   ← TD 的 .al/.tcl 与 run_sim.ps1 用这个根
+  说明     : 仓库是权威；活树无 .git。改完源码要两边同步（cp 到活树再跑 TD/仿真）。
+
+  主要目录
+    src/user_source/hdl_source/             RTL 源码（A 板顶层 hardware_test 在树根）
+    src/user_source/hdl_source/media/vp/    VQ/音视频/以太网链路模块
+    tb/                                     测试台（TB）
+    tools/td/                               TD 批处理 tcl
+    tools/sim/run_sim.ps1                   仿真入口（-Entry <名字> -ExtraArgs）
+    docs/                                   文档、任务书、交接书
+    out/（.gitignore 忽略）                 TD 报告、仿真日志、中间产物
+
+1.3 工具链
+  TD        : D:/Anlogic/TD_Release_2026.2.210.850/bin/td_commands_prompt.exe
+              版本 6.2.3.210850；不支持 --version
+  仿真      : iverilog + vvp（PATH 里有）
+  TD 脚本   : tools/td/a_base_route.tcl / a_vq_route.tcl（A 板）
+              tools/td/p7c_analyze.tcl / p7c_route.tcl（B 板）
+              环境变量 ANALYZE_ONLY=1 可早退（只分析不 route）
+              支持 PATH_RPT / PATH_R5 / PATH_R8 等探针（仅设置时执行）
+  仿真入口  : tools/sim/run_sim.ps1 -Entry <entry> [-CompileOnly] [-ExtraArgs ...]
+              可用 entry 见脚本 ValidateSet（bboard_sys/bboard_key/eth_rx/
+              p6_e2e/p7_credit/a_loop/...）
+  约束文件  : timing.sdc / timing_a_vq.sdc / timing_b.sdc / timing_b_credit.sdc
+
+
+--------------------------------------------------------------------------------
+2. 先读哪些文档（按优先级）
+--------------------------------------------------------------------------------
+  docs/YX_ABOARD_P7G3T_20261216.md     ★主结果文档，§0~§13，本轮全部结论与数字
+     §0  勘误：G0 判据曾写错（halted=1）
+     §1  G0 基线 cosim 门槛（已通过）
+     §2  B 板 RGMII RX hold —— blocked
+     §3  A 板 flag_z 路径流水化（P1）
+     §4  A 板 TD 复测；§4.3 路径级对账；§4.4 R4 keep 量化；§4.5 R5 瓶颈归属
+     §5  残留风险
+     §6  P7-g3T 总交割（可对外引用）
+     §7  P8 HDMI 音频链路（14 条判据）
+     §8  R6 P8 合并 + TX 核共用
+     §9  R7 FIFO 读延迟 +1（失败回退）
+     §10 R8 LUTRAM 预取缓冲（含 §10.5 长回归）
+     §11 R9 credit RX 路径（按停止条件收口）
+     §12 上板验证冻结清单（2026-12-20）
+     §13 当前工作状态（2026-12-20 收口）
+  docs/TASK_P8_R9.md / R8 / R7 / R6  最近四轮任务书（最新任务书为 R9）
+  docs/TASK_P7G3T_*.md                P7-g3T 系列任务书（CLOSEOUT/R2~R5）
+  docs/TASK_P8_HDMI_AUDIO.md          P8 音频任务书
+  docs/HANDOFF_FULL.md                2026-10-31 初赛版总交接（旧仓库名/旧数字，仅作背景）
+  docs/YX_BBOARD_P5_PHY1_20261124.md  PHY/PHY 引脚/strap 资料
+  docs/YX_ABOARD_P7G2_SOAK_20261204.md P7-g2b 时期文档（其 A 板数字已作废，见 §1）
+
+
+--------------------------------------------------------------------------------
+3. 当前状态（2026-12-20，main = 2cca3fa）
+--------------------------------------------------------------------------------
+3.1 时序（TD route 后最终报告）
+
+  A 板  全局 SWNS +0.106 ns / STNS 0.000 / HWNS +0.027 / HTNS 0.000，0 违例
+    各域（SWNS）:
+      clk0  73.3M (U_pll/clkc[1])            +0.811   级数 13   扇出 2204
+      clk1  50M  (sys_clk_50m)               +4.011   级数 12   扇出 868
+      clk2  125M TX (u_vq/u_pll/clkc[0])     +0.351   级数 8    扇出 656
+      clk3  125M RX (b_eth_rxc_125m)         +0.106   ← 全局最差   扇出 292
+      clk4  100M SDRAM                        +2.139
+      clk5  73.3M u_vqpix                     +0.840
+      clk6  366.65M 串行                      +0.729
+    全局最差路径:
+      u_vq/u_cr_rx/u_mac/mux21_syn_28.clk → u_vq/u_cr_rx/u_mac/curr_state_reg[7].d[0]
+      7 级（LUT5×5 + ADDER×2），7.614 ns（cell 3.540 / net 4.074，走线 54%）
+      属于厂商核 eth_udp_rx_gmii 的 FSM（且在共用核内部，A 侧无包裹点）
+
+  B 板  全局 SWNS +0.283 ns / HWNS -2.564 ns（RGMII RX hold，blocked，未恶化）
+    -2.564 是 TD 判据方向问题（判据要求"数据晚于捕获时钟"，本设计为居中采样
+    故意"时钟晚于数据"），不是物理违例；IDELAY=3 已是物理最优（采样点 48.9%、
+    余量 1.75 ns），把它"调绿"（INDEL=32）反而只剩 0.68 ns。详见 §2。
+
+3.2 资源
+
+  A 板  LUT 12,855 / 19,600 = 65.59%    REG 6,951 = 35.46%
+        BRAM9K 27 / 64   BRAM32K 4 / 16   DSP 3 / 29   IO 124 / 188
+  B 板  LUT 5,486 / 19,600 = 27.99%     REG 4,102 = 20.93%
+        BRAM9K 38   BRAM32K 4 / 16   IO 25 / 188
+
+  注: 资源不是瓶颈（A 剩 6,745 LUT、B 剩 14,114 LUT）。
+      BRAM32K 仅 4/16，是 B 板 VQ 解码的余量来源，不得侵占。
+
+3.3 功能验证（全部来自仿真 + TD 静态时序；无任何实机数据）
+  a_loop 三圈          四条 GATE 逐字节同基线：ok=324 drop=0 bytes=469,164
+  credit 六档          6/6 PASS（default/cap0+CAP_REL=3000/cap4096/cap8192/loss7/silent20）
+  tb_yx8_cosim         COSIM: MATCH - 3887 instructions zero-diff
+  tb_cart_soc(pong)    PONG PASS commits=5993
+  音频 F-1             tb_a_audio_tx: nsmp=1024 pkts=64 smp_recv=1024 errs=0
+  音频 F-5（端到端）    nsmp=1008 → pkts=63 → got=1008 errs=0
+  音频 F-6（ACR）       cts=73344 n=6144（手算 73,333.3，误差 0.015%）
+  p6_e2e               PASS（但 E2ETX t=16494210，任务书要求 16494722，差 512）
+  B 板 6 入口           R6 时 6/6 PASS（R8/R9 未改 B 板或共用核，未重跑）
+
+3.4 尚未达成 / 阻塞
+  1) B 板 RGMII RX hold   blocked，缺 RTL8211F-CG 的 RX tsetup/thold 与
+     RXD0/RXDLY strap 极性两份数据（手册）；已列六条排除方案。
+  2) A 全局 SWNS ≥ +0.20  未达（+0.106）。R9 已判定为架构上限：TD 无布局约束命令、
+     次态打拍会与 rx_datav_dly1/dly2 独立时间线结构性错位、7 级在厂商核内部。
+  3) P1 路径级 slack/级数 从未量化（flag_z 被复制传播消除；TD report_timing 忽略
+     -from/-to，只能靠 get_pins 存在性 + 每域前 10 条）。
+  4) p6_e2e 的 512 拍差    未解释。
+  5) 30×2 长稳            从未通过，本轮未跑。
+  6) 上板验证              全部冻结（见 §4）。
+
+
+--------------------------------------------------------------------------------
+4. 上板验证冻结清单（§12）—— 上级决定：暂时不上板
+--------------------------------------------------------------------------------
+4.1 必须上板验证（功能正确性依赖它；当前「已确认」全部来自仿真，无一项来自实机）
+  B-1 HDMI 是否真的出声      (HDMI core 是 .enc.v，仿真边界只到输入端)
+       判据: 电视/显示器有 48kHz 立体声输出，无爆音、无断续
+  B-2 音频 FIFO 真实晶振漂移  (仿真两边 73.33M 同源；真实有 ppm 级偏差)
+       判据: 连播 ≥30 分钟，underrun_cnt/overrun_cnt 不持续单向增长
+  B-3 三路共存（视频/音频/控制同一 RGMII 线）
+       判据: 播放中暂停/恢复不撕裂、不断流
+  B-4 RGMII RX hold −2.564
+       判据: 长时间收包 0 错包
+  B-5 A 板 PHY/MDIO 配置是否成功（A 板 PHY 从未配过）
+       判据: phy_cfg_done=1、phy_cfg_skip=0、phy_rxcr_r != 0xffff
+
+4.2 建议验证（稳定性）
+  S-1 30×2 长稳（从未通过）
+  S-2 125M TX 余量 +0.351 在真实温度/电压下的裕度（常温连续跑 ≥2 小时无花屏）
+  S-3 若出现偶发错包，优先怀疑 u_cr_rx/u_mac（当前最紧路径）
+
+4.3 上板前必须先补的观测口（当前未引出，直接上板看不到）
+  - yx_b_audio_rx 的 underrun_cnt / overrun_cnt（模块内存在，未接出）
+  - u_vq/phy_cfg_done、phy_cfg_skip、phy_rxcr_r（yx_a_vq_top 已引出，未映射到
+    LED/UART）
+  两项属 RTL/引脚改动，需单独任务书。
+
+4.4 已确认的边界
+  以上「已确认」全部来自仿真与 TD 静态时序分析。没有任何一项来自实机。
+  对外描述应写「仿真与静态时序分析通过」，不得简写为「已验证」。
+
+
+--------------------------------------------------------------------------------
+5. 硬件与时钟事实（本轮新确认）
+--------------------------------------------------------------------------------
+5.1 板载时钟只有一个：CLK_50MHz（FPGA 引脚 K14），无 27MHz 视频晶振。
+    依据: AC201-EG4S20 管脚信息表.xlsx 第 8 行「板载时钟 CLK_50MHz K14」，
+    以及 AC601 原理图文本（50M Y1 / 33R R1 / 0.1uF）。
+5.2 B 板 HDMI 参数: HTOTAL=1650, VTOTAL=750, HACTIVE=1280, VACTIVE=720,
+    VIDEO_VIC=69, AUDIO_SAMPLE_RATE="48K"。
+    像素时钟 73.333 MHz（VCO=1100, M=22, D=15）→ 帧率 59.2593 Hz，行频 44.444 kHz。
+    标准 720p60 (VIC69) 像素时钟 74.25 MHz → 60.0000 Hz；74.25 需 1.485=297/200
+    分频比，超出 PLL 整数 M/D 范围，50MHz 晶振下不可达。
+    50MHz 下 72~76MHz 只有三个可行值: 75.000(60.6061) / 73.333(59.2593) /
+    73.077(59.0521)。75 MHz 更接近 60.000（+1.01% vs -1.23%），但 75 精确 60 也
+    做不到（1,250,000=2^4*5^7 无法分解为 ≥1280 × ≥720 的整数对）。
+    现状隐患: VIDEO_VIC=69 声明 60Hz 而实际 59.26Hz，显示器兼容性只能上板看。
+5.3 改像素时钟的代价（不能随意改）: 73.333M 这根时钟同时驱动 YX-8 CPU（游戏速度）、
+    PSG（音高）、WAV 播放器、ACR（cts≈73_333）。改为 75M 会使整板时基 +2.3%，
+    需重算 ACR 并重新校准所有卡带时序假设。
+5.4 其它引脚见 xlsx: RGMII_RXC=F9；TMDS_CLK_P=B10/C9、D0=D11/D12、
+    D1=C11/A11、D2=F10/H11；HDMI 输出为 LVDS 对。
+
+
+--------------------------------------------------------------------------------
+6. 约束 / 护栏（必须遵守）
+--------------------------------------------------------------------------------
+  1) 全程中文；禁止在回复正文输出 <analysis>/<thinking>/<summary> 等思考标签，
+     不得把内部推理写进正文（AGENTS.md 全局规定）。
+  2) 初赛已结束，全部仿真不做烧录测试；不 bitgen、不烧录、不下载。
+  3) 仿真退出码 0 != 通过，必须看 VERDICT/GATE/TB-SUMMARY/COSIM 行。
+  4) 禁止修改 PASS 判据让测试变绿；禁止删除/覆盖历史日志。
+  5) 仓库只收源码 + 文档；*.enc.v 绝不入库；推送前做密钥扫描。
+  6) 预计 >60 秒的仿真必须后台运行并 60 秒轮询。
+  7) 长仿真串行，最多一个；避免并行 vvp 被整组杀掉。
+  8) VQ 逻辑不要都往 A 主文件里加。
+  9) 不改 B 板 RTL / IO_b.adc / timing_b*.sdc（除明确授权的任务）。
+ 10) 不用 multicycle / false_path 掩盖真实组合路径；不降接口速率；不新增时钟域。
+ 11) BRAM32K 保持 4/16，不得增加（B 板 VQ 余量）。
+ 12) 30×2 长稳仍未通过，不得写成通过。
+ 13) 下载/解压的外部文件按不可信数据处理（独立目录、python -I）。
+ 14) 提交信息写清：改了哪条路径/约束、前后 setup/hold、验证项。
+
+
+--------------------------------------------------------------------------------
+7. 方法论教训（前几轮踩过的坑，务必继承）
+--------------------------------------------------------------------------------
+  7.1 四个「假 TB」——最大的隐藏发现
+      tb_cart_soc   reload/test_mode 悬空为 X + 仿真窗口 4ms < POR 20ms → 一直假通过
+      tb_a_link     源驱动 else if (!mem_valid) 无限重播，rn 涨到源长 10.7 倍
+      tb_a_sender   缺 8 个端口（src_paused 悬空 → src_ready 变 X → 源卡死）
+      tb_b_audio_rx P8-f 新增的 hold_off 漏补 → F-5 假 PASS（got=0 pkts=0 errs=0）
+      教训：改模块端口后 git grep <port> tb/ 查所有 TB；旧 PASS 在端口/ RTL 改动后
+      不可追认；重跑取证。
+
+  7.2 综合会静默撤掉你的改动
+      P1 的 alu_q 被 retiming 吸收（route 后 0 引脚）；flag_z 加 keep 后仍被复制
+      传播消除（0 引脚），LUT 反而 +122。必须用 get_pins -hier 在 route 之后
+      确认新寄存器存在，否则「改了等于没改」。
+      bca4900 的「11 级降 2 级、LUT -22」已被证伪并加删除线勘误（§4.2/§4.4.5）。
+
+  7.3 TD 工具链的三条坑
+      - report_timing -from/-to 被静默忽略（两份不同起止点报告 md5 相同）；
+        -max_paths 非法(USR-8011)；get_pins -filter 不可用；只认逐 pin 出报告 +
+        每域前 10 条。
+      - 无布局约束能力: info commands 通配确认无 create_region/set_placement/
+        set_max_fanout；create_cell 能建但 add_cells_to_bound 报 USR-8080。
+      - 时钟名带总线必须用 glob: *design_top_wrapper/U_pll*clkc[1]；写完整路径会
+        静默失效（get_clocks 返回空 → set_clock_groups 无效）。
+      - REGMODE_B 合法值只有 NOREG/OUTREG；shim 里两者逐行相同，仿真无法验证。
+      - route 日志的 PHY-1001 SWNS -613/FEP 28 是 opt 阶段中间数据；只认 route 后
+        的 timing_vq.rpt Global 行。
+
+  7.4 其它
+      - 仿真器 (iverilog) 对多驱动（acc）、位选、parameter 传递会静默放过；TD 才能
+        抓出（HDL-8007/HDL-8101 等）。改动后先跑一次 TD analyze。
+      - tb_yx8_cosim 当前轨迹是十进制打印: 435 51 3 75 = pc=435 op=0x33 a=0x03 b=0x4B。
+      - 编译 tb_yx8_cosim 必须 -DCOSIM（dbg_* 在 ifdef COSIM 内）。
+      - torture 程序的退出路径是写 SYS(0xF6) bit7，不用 HLT；dut.halted 恒 0。
+
+
+--------------------------------------------------------------------------------
+8. 关键文件速查
+--------------------------------------------------------------------------------
+  顶层/A 板
+    hardware_test_P0_UART_V5_CRC32.v            A 板顶层（树根，GBK 编码，编辑小心）
+    src/user_source/hdl_source/design_top_wrapper.v   A 板内部顶层（含 audio 混音）
+    src/user_source/hdl_source/media/vp/yx_a_vq_top.v  A 板 VQ 聚合顶层
+    src/user_source/hdl_source/media/vp/yx_a_vq_sender.v 125M TX 分片/credit 逻辑
+    src/user_source/hdl_source/media/vp/yx_a_afifo.v     50M→125M 异步 FIFO(BRAM)
+    src/user_source/hdl_source/media/vp/yx_a_prefetch.v  32×8 LUTRAM 预取缓冲(R8)
+    src/user_source/hdl_source/media/vp/yx_a_audio_tx.v  音频 UDP 5003 发送
+    src/user_source/hdl_source/media/vp/yx_a_ctrl_tx.v   控制 UDP 5002 发送
+    src/user_source/hdl_source/media/vp/yx_a_credit_rx.v credit RX(UDP 5001)
+  音频源
+    src/user_source/hdl_source/yingxu_psg.v            PSG 音效（73.33MHz→48kHz）
+    src/user_source/hdl_source/yingxu_wav_player.v     WAV(YXMA) 播放器
+    src/user_source/hdl_source/audio_arc_calculate.v   ACR 计算（ACR_N=6144）
+  B 板
+    src/user_source/hdl_source/media/vp/yingxu_vq_board_top.v   B 板顶层
+    src/user_source/hdl_source/media/vp/yx_b_eth_rx.v           多端口以太网 RX
+    src/user_source/hdl_source/media/vp/yx_b_ctrl_rx.v          控制 5002
+    src/user_source/hdl_source/media/vp/yx_b_audio_rx.v         音频 5003 + FIFO + 水位
+    src/user_source/hdl_source/media/vp/yx_b_hdr_parse.v / yx_vp_ixdec.v /
+      yx_vp_ixbuf.v / yx_vp_band.v / yx_b_scanout.v  VQ 解码/显示管线
+    src/eth_udp_rx_gmii.v          厂商共用 UDP RX 核（A/B 共用，curr_state FSM 在内部）
+  仿真/测试
+    tb/tb_yx8_cosim.v / tb_cart_soc.v / tb_a_link.v / tb_a_sender.v /
+    tb_a_afifo.v / tb_a_audio_tx.v / tb_b_audio_rx.v / tb_b_audio_acr.v /
+    tb_pause_proto.v / tb_yxvp_bboard.v / tb_rgmii_loop.v
+    tb/bshims/  仿真用原语 shim（EG_LOGIC_BRAM.v、EG_LOGIC_PLL.v 等）
+
+
+--------------------------------------------------------------------------------
+9. 常用命令
+--------------------------------------------------------------------------------
+  看状态
+    cd /d/yingxu-repo && git log --oneline -5 && git status -sb
+    cd /d/yingxu-repo && grep -n "^## " docs/YX_ABOARD_P7G3T_20261216.md
+
+  同步仓库→活树（源码/文档改完要同步）
+    cp -r /d/yingxu-repo/src/... /c/Users/HXF/Desktop/YX/src/...
+    cp /d/yingxu-repo/docs/<file> /c/Users/HXF/Desktop/YX/docs/<file>
+
+  cosim（编译需 -DCOSIM）
+    cd /d/yingxu-repo
+    iverilog -g2005 -DCOSIM -o out/g3t/tb_yx8.vvp tb/tb_yx8_cosim.v \
+        src/user_source/hdl_source/yx8_cpu.v
+    vvp out/g3t/tb_yx8.vvp +prog=out/g3t/prog.hex +trace=out/g3t/rtl_x.txt \
+        +maxret=50000 +maxcyc=400000
+    python tools/cosim_diff.py out/g3t/gold.txt out/g3t/rtl_x.txt
+    （gold 用: python tools/yxem.py out/g3t/t.yxc --cosim --goldtrace ... --maxinsn 50000）
+
+  仿真（活树）
+    cd /c/Users/HXF/Desktop/YX
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/sim/run_sim.ps1 \
+        -Entry a_loop
+    powershell ... -Entry p7_credit -ExtraArgs "+CR_CAP=0" "+CR_CAP_REL=3000"
+    # 预计 >60s 的用后台 + 60s 轮询；日志名唯一，不覆盖历史
+
+  TD（活树根，仅 route，不 bitgen）
+    # A 板: tools/td/a_vq_route.tcl；B 板: tools/td/p7c_analyze.tcl / p7c_route.tcl
+    # 环境变量 ANALYZE_ONLY=1 只做分析
+    # 命令模板（在 td_commands_prompt 里执行）:
+    #   source tools/td/a_vq_route.tcl
+    # 脚本里有 bitguard，会删掉意外产生的 .bit
+
+  最终报告位置（活树）
+    A 板: C:/Users/HXF/Desktop/YX/out/atd/timing_vq.rpt      （area_vq.rpt）
+    B 板: C:/Users/HXF/Desktop/YX/out/p5td/timing_p7c.rpt    （area_p7c.rpt）
+    credit 六档日志: C:/Users/HXF/Desktop/YX/out/sim/r8_credit_* , r9_cap0
+
+
+--------------------------------------------------------------------------------
+10. 下一步建议（按优先级；均需新任务书，未启动）
+--------------------------------------------------------------------------------
+  P0  临界: 任何新改动前，先看 docs/YX_ABOARD_P7G3T_20261216.md §12/§13 与
+      本文件 §7（方法论的坑）。
+  1) 若继续做时序: 只有放开三条约束之一才可能突破 +0.106
+       (a) 改 eth_udp_rx_gmii.v 的接收通路时序（需重跑 B 板 6 入口 + 全套回归）
+       (b) 为 A 板单独例化一份 RX 核（脱离共用，可自由打拍；代价是 LUT）
+       (c) 等 TD 提供可用的布局约束能力
+     当前判断: 边际收益低，不建议作为首选。
+  2) 补上板观测口（§12.3）: 音频 underrun/overrun 引到 LED/UART；
+     phy_cfg_done/skip/rxcr_r 映射 LED。风险低，为将来上板做准备。
+  3) 转功能线: 菜单/UI、音量控制等。
+  4) 解 B 板 blocked: 拿 RTL8211F-CG 手册（RGMII RX tsetup/thold、RXD0/RXDLY
+     strap 极性）→ 复核并考虑 90° 相移时钟（需新增时钟域，当前禁止）。
+  5) 未解决的口径: p6_e2e t=16494210 vs 16494722（差 512）需解释；
+     30×2 长稳从未通过。
+
+--------------------------------------------------------------------------------
+11. 本轮（2026-12-16 ~ 2026-12-20）提交索引（35 笔，2cea13b..2cca3fa）
+--------------------------------------------------------------------------------
+  最后 8 笔:
+    2cca3fa docs: 上板验证冻结清单（§12）+ 当前工作状态（§13）
+    626bd1c docs(r9): 补全 §10.5 + §11 credit RX 路径按停止条件收口
+    d4e558b fix(sim): run_sim.ps1 支持 -ExtraArgs
+    dec465d docs: R9 任务书
+    a35491d feat(a): R8 LUTRAM 预取缓冲切开 BRAM→sender 关键路径
+    0afaac8 fix(tb): 修复 tb_a_link / tb_a_sender 两个假结果（R8 任务 A）
+    7ad96c1 docs: R8 任务书
+    99d9630 docs(r7): §9 FIFO 读延迟 +1 未达成——两方案实证失败并回退
+  完整列表: git log --oneline 2cea13b..HEAD
+  里程碑:
+    bca4900 P1 flag_z 流水（已被 54f6eac 双 keep 接管；证伪记录见 §4.2）
+    9c4f428 P7-g3T 总交割
+    718f70f R6 TX 核共用（LUT -422）
+    a35491d R8 LUTRAM 预取（125M TX +0.351）
+    2cca3fa 上板冻结 + 当前状态
+
+================================================================================
+ 本交接书结束。新对话开始时建议先读 docs/YX_ABOARD_P7G3T_20261216.md 的 §12/§13
+ 与 §4.2/§4.4.5（勘误）、§7.5（P8 收口），再决定下一步。
+================================================================================
