@@ -7,7 +7,8 @@
 //
 // Directory: one 512 B sector at DIR_LBA, captured into yx_a_vqdir (which
 // validates magic/version/entry size). A bad directory goes to S_ERR and never
-// hangs; an empty directory stays in S_MENU and ENTER does nothing.
+// hangs; an empty directory stays in S_MENU and key_enter (KEY1 short on
+// the board) does nothing.
 //
 // Segment: the entry gives start_sector / sector_count and the exact byte_len
 // (reserved field +24). The player forwards exactly byte_len bytes to the
@@ -66,6 +67,7 @@ module yx_a_vq_player #(
     output wire [27:0] cur_start,
     output wire [15:0] cur_sectors,
     output wire [1:0]  cur_flags,      // F3: current entry flags bits [1:0]
+    output wire [1:0]  sel_flags,      // F3b: selected entry flags preview
     output wire [1:0]  err_code,
     output wire        dir_ready,
     output wire        dir_magic_ok,
@@ -103,6 +105,9 @@ module yx_a_vq_player #(
     reg [15:0] cur_cnt_r;
     reg [31:0] cur_len_r;
     reg [15:0] cur_flags_r;
+    reg [1:0]  sel_flags_r;
+    reg [1:0]  pf_cnt;
+    reg [3:0]  sel_pf_q;
 
     // fetch
     reg [3:0]  fstep;
@@ -164,12 +169,42 @@ module yx_a_vq_player #(
     wire [8:0] fetch_addr = ent_base + 9'd16 + {5'd0, fstep} +
                             (fetch_warm ? 9'd0 : 9'd1);
     wire [8:0] copy_raddr = copy_idx + (copy_warm ? 9'd0 : 9'd1);
+    // F3b: in MENU/PLAY the BRAM read port is free, so use it to preview the
+    // selected entry's flags byte (+22: low byte, bits [1:0] = loop/next).
+    wire [8:0] sel_flags_addr = 9'd54 + {sel, 5'b0};
     assign dir_rd_addr  = (st == S_FETCH) ? fetch_addr :
-                          (st == S_COPY)  ? copy_raddr : menu_addr;
+                          (st == S_COPY)  ? copy_raddr :
+                          ((st == S_MENU) || (st == S_PLAY)) ? sel_flags_addr :
+                          menu_addr;
     // The parser owns the read port during S_DIRCHK (internal mux in vqdir);
     // all other states use the external port (fetch / menu copy / menu debug).
     assign dir_rd_en    = (st != S_DIR) && (st != S_DIRCHK);
     assign menu_data    = dir_rd_data;
+
+    // After sel or state changes, wait 2 cycles for the synchronous BRAM read
+    // to settle, then track the selected entry's flags.
+    always @(posedge clk or posedge rst) begin
+        if (rst) begin
+            sel_flags_r <= 2'd0;
+            pf_cnt      <= 2'd0;
+            sel_pf_q    <= 4'd0;
+        end
+        else if ((st == S_MENU) || (st == S_PLAY)) begin
+            if (sel != sel_pf_q) begin
+                sel_pf_q <= sel;
+                pf_cnt   <= 2'd0;
+            end
+            else if (pf_cnt != 2'd2) begin
+                pf_cnt <= pf_cnt + 2'd1;
+            end
+            if (pf_cnt == 2'd2)
+                sel_flags_r <= dir_rd_data[1:0];
+        end
+        else begin
+            sel_pf_q <= sel;
+            pf_cnt   <= 2'd0;
+        end
+    end
 
     // P7-g1: the menu RAM is filled from the directory BRAM, one byte per
     // cycle, after the header has been validated. This keeps the menu's
@@ -506,6 +541,7 @@ module yx_a_vq_player #(
     assign cur_start   = cur_start_r;
     assign cur_sectors = cur_cnt_r;
     assign cur_flags   = cur_flags_r[1:0];
+    assign sel_flags   = sel_flags_r;
     assign err_code    = d_err;
     assign dir_ready   = d_ready;
     assign dir_magic_ok= d_magic;

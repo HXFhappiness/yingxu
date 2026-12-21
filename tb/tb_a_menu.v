@@ -9,7 +9,8 @@
 //   4. DE is high for 1280 pixels per active line, HS/VS pulse widths are sane;
 //   5. F2/F3 extended status suffix (state/loop/volume/mode, chars 26..54)
 //      matches the 8x16 font bitmap across frames, including a live change of
-//      paused/loop/vol and the effective F3 mode (LOOP -> NEXT).
+//      paused/loop/vol and the effective F3 mode (LOOP -> NEXT);
+//   6. F4 key legend at y=672..687 matches the 8x16 font bitmap pixel-for-pixel.
 `timescale 1ns / 1ps
 
 module tb_a_menu;
@@ -32,7 +33,7 @@ module tb_a_menu;
     reg        paused = 1'b0;
     reg        loop_sw = 1'b1;    // L:ON
     reg [1:0]  vol_sel = 2'b10;   // V:-12dB
-    reg [1:0]  cur_flags = 2'b00; // F3 current entry flags [1:0]
+    reg [1:0]  cur_flags = 2'b00; // F3b selected entry flags [1:0]
     reg [15:0] pkt  = 16'h1234;
     reg [1:0]  mode = 2'd0;
     reg [31:0] bytes= 32'd0;
@@ -49,7 +50,7 @@ module tb_a_menu;
         .clk_pix(clk_pix), .rst_pix(rst_pix),
         .clk_wr(clk_wr), .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
         .sel(sel), .nent(nent), .state(state),
-        .paused(paused), .loop_sw(loop_sw), .vol_sel(vol_sel), .cur_flags(cur_flags),
+        .paused(paused), .loop_sw(loop_sw), .vol_sel(vol_sel), .sel_flags(cur_flags),
         .stat_pkt(pkt), .stat_mode(mode), .stat_bytes(bytes), .stat_drop(drop),
         .tft_rgb(tft_rgb), .tft_hs(tft_hs), .tft_vs(tft_vs),
         .tft_de(tft_de), .tft_bl(tft_bl)
@@ -163,6 +164,79 @@ module tb_a_menu;
         end
     endfunction
 
+    // F4 key legend reference
+    reg  [7:0] leg_ch;
+    reg  [3:0] leg_row;
+    wire [7:0] leg_bits;
+    yingxu_font8x16_lite u_font_l (.char_code(leg_ch), .row(leg_row), .row_bits(leg_bits));
+
+    function [7:0] exp_leg_ch;
+        input [5:0] idx;
+        begin
+            case (idx)
+                6'd0: exp_leg_ch = 8'h4B;
+                6'd1: exp_leg_ch = 8'h45;
+                6'd2: exp_leg_ch = 8'h59;
+                6'd3: exp_leg_ch = 8'h30;
+                6'd4: exp_leg_ch = 8'h20;
+                6'd5: exp_leg_ch = 8'h53;
+                6'd6: exp_leg_ch = 8'h48;
+                6'd7: exp_leg_ch = 8'h4F;
+                6'd8: exp_leg_ch = 8'h52;
+                6'd9: exp_leg_ch = 8'h54;
+                6'd10: exp_leg_ch = 8'h3D;
+                6'd11: exp_leg_ch = 8'h4E;
+                6'd12: exp_leg_ch = 8'h45;
+                6'd13: exp_leg_ch = 8'h58;
+                6'd14: exp_leg_ch = 8'h54;
+                6'd15: exp_leg_ch = 8'h20;
+                6'd16: exp_leg_ch = 8'h4C;
+                6'd17: exp_leg_ch = 8'h4F;
+                6'd18: exp_leg_ch = 8'h4E;
+                6'd19: exp_leg_ch = 8'h47;
+                6'd20: exp_leg_ch = 8'h3D;
+                6'd21: exp_leg_ch = 8'h50;
+                6'd22: exp_leg_ch = 8'h52;
+                6'd23: exp_leg_ch = 8'h45;
+                6'd24: exp_leg_ch = 8'h56;
+                6'd25: exp_leg_ch = 8'h20;
+                6'd26: exp_leg_ch = 8'h20;
+                6'd27: exp_leg_ch = 8'h4B;
+                6'd28: exp_leg_ch = 8'h45;
+                6'd29: exp_leg_ch = 8'h59;
+                6'd30: exp_leg_ch = 8'h31;
+                6'd31: exp_leg_ch = 8'h20;
+                6'd32: exp_leg_ch = 8'h53;
+                6'd33: exp_leg_ch = 8'h48;
+                6'd34: exp_leg_ch = 8'h4F;
+                6'd35: exp_leg_ch = 8'h52;
+                6'd36: exp_leg_ch = 8'h54;
+                6'd37: exp_leg_ch = 8'h3D;
+                6'd38: exp_leg_ch = 8'h50;
+                6'd39: exp_leg_ch = 8'h4C;
+                6'd40: exp_leg_ch = 8'h41;
+                6'd41: exp_leg_ch = 8'h59;
+                6'd42: exp_leg_ch = 8'h2F;
+                6'd43: exp_leg_ch = 8'h50;
+                6'd44: exp_leg_ch = 8'h41;
+                6'd45: exp_leg_ch = 8'h55;
+                6'd46: exp_leg_ch = 8'h53;
+                6'd47: exp_leg_ch = 8'h45;
+                6'd48: exp_leg_ch = 8'h20;
+                6'd49: exp_leg_ch = 8'h4C;
+                6'd50: exp_leg_ch = 8'h4F;
+                6'd51: exp_leg_ch = 8'h4E;
+                6'd52: exp_leg_ch = 8'h47;
+                6'd53: exp_leg_ch = 8'h3D;
+                6'd54: exp_leg_ch = 8'h42;
+                6'd55: exp_leg_ch = 8'h41;
+                6'd56: exp_leg_ch = 8'h43;
+                6'd57: exp_leg_ch = 8'h4B;
+                default: exp_leg_ch = 8'h20;
+            endcase
+        end
+    endfunction
+
     // ---------------- output sampling (one behind x/y) ----------------
     reg [10:0] px, py;
     reg [15:0] prgb;
@@ -172,6 +246,7 @@ module tb_a_menu;
     reg [31:0] st_hash;
     reg [31:0] hash_pkt1234;
     integer    suf_ok, suf_bad;
+    integer    leg_ok, leg_bad;
     integer    frame_seen;
     reg        got_hash0;
     reg        started;
@@ -235,6 +310,20 @@ module tb_a_menu;
                                  px, py, prgb, exp_ch, exp_bits);
                 end
             end
+            // F4 key legend glyph check (x 64..527, y 672..687, 58 chars)
+            if ((py >= 672) && (py < 688) && (px >= 64) && (px < 64 + 58*8)) begin
+                leg_row = py[3:0];
+                leg_ch  = exp_leg_ch(((px - 64) >> 3));
+                #1;
+                if (prgb === (leg_bits[7 - px[2:0]] ? C_TEXT : C_BG))
+                    leg_ok = leg_ok + 1;
+                else begin
+                    leg_bad = leg_bad + 1;
+                    if (leg_bad < 8)
+                        $display("  LEG-MISMATCH x=%0d y=%0d got=%04h ch=%02h bits=%02h",
+                                 px, py, prgb, leg_ch, leg_bits);
+                end
+            end
         end
 
         // raster sanity counters (one active line)
@@ -283,7 +372,7 @@ module tb_a_menu;
         tit_ok = 0; tit_bad = 0; bar_ok = 0; bar_bad = 0;
         de_cnt = 0; hs_cnt = 0; vs_cnt = 0;
         st_hash = 32'd0; frame_seen = 0; got_hash0 = 1'b0; started = 1'b0; hash_pkt1235 = 32'd0;
-        suf_ok = 0; suf_bad = 0;
+        suf_ok = 0; suf_bad = 0; leg_ok = 0; leg_bad = 0;
         $display("=== tb_a_menu: GATE-MENU (sel=1 n=3) ===");
         repeat (5) @(posedge clk_pix);
         rst_pix = 1'b0;
@@ -303,8 +392,9 @@ module tb_a_menu;
         chk(got_hash0 === 1'b1, "status hash captured");
         chk(hash_pkt1235 !== hash_pkt1234, "status bar changes with packet count");
         chk(suf_bad === 0 && suf_ok >= 2 * 29 * 16 * 8, "F2/F3 status suffix glyphs (state/loop/vol/mode)");
-        $display("  title_ok=%0d bad=%0d bar_ok=%0d bar_bad=%0d hash0=%08h hash1=%08h suf_ok=%0d suf_bad=%0d",
-                 tit_ok, tit_bad, bar_ok, bar_bad, hash_pkt1234, hash_pkt1235, suf_ok, suf_bad);
+        chk(leg_bad === 0 && leg_ok >= 2 * 58 * 16 * 8, "F4 key legend glyphs (KEY0/KEY1)");
+        $display("  title_ok=%0d bad=%0d bar_ok=%0d bar_bad=%0d hash0=%08h hash1=%08h suf_ok=%0d suf_bad=%0d leg_ok=%0d leg_bad=%0d",
+                 tit_ok, tit_bad, bar_ok, bar_bad, hash_pkt1234, hash_pkt1235, suf_ok, suf_bad, leg_ok, leg_bad);
         chk(de_cnt > 0, "DE active in frame");
 
         $display("");

@@ -40,7 +40,7 @@ module yx_a_menu #(
     input  wire        paused,       // F2: player paused (S_PLAY)
     input  wire        loop_sw,      // F2: SW0 logical loop enable
     input  wire [1:0]  vol_sel,      // F2: logical SW3/SW2 volume level
-    input  wire [1:0]  cur_flags,    // F3: current entry flags [1:0]
+    input  wire [1:0]  sel_flags,    // F3b: selected entry flags [1:0]
     input  wire [15:0] stat_pkt,
     input  wire [1:0]  stat_mode,
     input  wire [31:0] stat_bytes,
@@ -73,7 +73,7 @@ module yx_a_menu #(
     reg        paused_s1, paused_s2;
     reg        loop_s1, loop_s2;
     reg [1:0]  vol_s1, vol_s2;
-    reg [1:0]  cflg_s1, cflg_s2;
+    reg [1:0]  sflg_s1, sflg_s2;
 
     always @(posedge clk_pix) begin
         sel_s1 <= sel;   sel_s2 <= sel_s1;
@@ -86,13 +86,13 @@ module yx_a_menu #(
         paused_s1<= paused;  paused_s2<= paused_s1;
         loop_s1  <= loop_sw; loop_s2  <= loop_s1;
         vol_s1   <= vol_sel; vol_s2   <= vol_s1;
-        cflg_s1  <= cur_flags; cflg_s2 <= cflg_s1;
+        sflg_s1  <= sel_flags; sflg_s2 <= sflg_s1;
     end
 
     // F3: effective end-of-segment mode shown on the status line.
     // 0=LOOP (SW0 forced or entry flags.bit0), 1=NEXT (flags.bit1), 2=ONCE.
-    wire [1:0] eff_mode = (loop_s2 || cflg_s2[0]) ? 2'd0 :
-                          cflg_s2[1]               ? 2'd1 : 2'd2;
+    wire [1:0] eff_mode = (loop_s2 || sflg_s2[0]) ? 2'd0 :
+                          sflg_s2[1]               ? 2'd1 : 2'd2;
 
     reg [19:0] win;
     reg [7:0]  rate;
@@ -179,6 +179,7 @@ module yx_a_menu #(
     wire [10:0] sx_i = x1 - 11'd208;
     wire [10:0] sx_n = x1 - 11'd240;
     wire [10:0] sx_s = x1 - 11'd64;
+    wire [10:0] sx_l = x1 - 11'd64;
 
     function [7:0] hexch;
         input [3:0] v;
@@ -192,7 +193,7 @@ module yx_a_menu #(
     //   27..33 "ST:<4-char state>" (PAUS when playing and paused)
     //   35..39 "L:ON "/"L:OFF" (SW0 loop switch)
     //   41..47 "V:0dB  /V:-6dB /V:-12dB/V:MUTE " (SW3/SW2 volume)
-    //   49..54 "M:LOOP"/"M:NEXT"/"M:ONCE" (F3 effective segment-end mode)
+    //   49..54 "M:LOOP"/"M:NEXT"/"M:ONCE" (F3b effective mode of selected entry)
     function [31:0] state_word;
         input [3:0] st;
         input       pz;
@@ -307,6 +308,74 @@ module yx_a_menu #(
         end
     endfunction
 
+    // F4: bottom key legend (KEY0/KEY1 are the only user buttons; KEY2 is reset).
+    function [7:0] legend_ch;
+        input [5:0] idx;
+        begin
+            case (idx)
+                6'd0: legend_ch = 8'h4B;
+                6'd1: legend_ch = 8'h45;
+                6'd2: legend_ch = 8'h59;
+                6'd3: legend_ch = 8'h30;
+                6'd4: legend_ch = 8'h20;
+                6'd5: legend_ch = 8'h53;
+                6'd6: legend_ch = 8'h48;
+                6'd7: legend_ch = 8'h4F;
+                6'd8: legend_ch = 8'h52;
+                6'd9: legend_ch = 8'h54;
+                6'd10: legend_ch = 8'h3D;
+                6'd11: legend_ch = 8'h4E;
+                6'd12: legend_ch = 8'h45;
+                6'd13: legend_ch = 8'h58;
+                6'd14: legend_ch = 8'h54;
+                6'd15: legend_ch = 8'h20;
+                6'd16: legend_ch = 8'h4C;
+                6'd17: legend_ch = 8'h4F;
+                6'd18: legend_ch = 8'h4E;
+                6'd19: legend_ch = 8'h47;
+                6'd20: legend_ch = 8'h3D;
+                6'd21: legend_ch = 8'h50;
+                6'd22: legend_ch = 8'h52;
+                6'd23: legend_ch = 8'h45;
+                6'd24: legend_ch = 8'h56;
+                6'd25: legend_ch = 8'h20;
+                6'd26: legend_ch = 8'h20;
+                6'd27: legend_ch = 8'h4B;
+                6'd28: legend_ch = 8'h45;
+                6'd29: legend_ch = 8'h59;
+                6'd30: legend_ch = 8'h31;
+                6'd31: legend_ch = 8'h20;
+                6'd32: legend_ch = 8'h53;
+                6'd33: legend_ch = 8'h48;
+                6'd34: legend_ch = 8'h4F;
+                6'd35: legend_ch = 8'h52;
+                6'd36: legend_ch = 8'h54;
+                6'd37: legend_ch = 8'h3D;
+                6'd38: legend_ch = 8'h50;
+                6'd39: legend_ch = 8'h4C;
+                6'd40: legend_ch = 8'h41;
+                6'd41: legend_ch = 8'h59;
+                6'd42: legend_ch = 8'h2F;
+                6'd43: legend_ch = 8'h50;
+                6'd44: legend_ch = 8'h41;
+                6'd45: legend_ch = 8'h55;
+                6'd46: legend_ch = 8'h53;
+                6'd47: legend_ch = 8'h45;
+                6'd48: legend_ch = 8'h20;
+                6'd49: legend_ch = 8'h4C;
+                6'd50: legend_ch = 8'h4F;
+                6'd51: legend_ch = 8'h4E;
+                6'd52: legend_ch = 8'h47;
+                6'd53: legend_ch = 8'h3D;
+                6'd54: legend_ch = 8'h42;
+                6'd55: legend_ch = 8'h41;
+                6'd56: legend_ch = 8'h43;
+                6'd57: legend_ch = 8'h4B;
+                default: legend_ch = 8'h20;
+            endcase
+        end
+    endfunction
+
     wire [3:0] nchar = sx_n[6:3];
     wire [8:0] nm_addr = 9'd32 + {entry[3:0], 5'b0} + {5'd0, nchar};
     wire [7:0] nm_byte = nmem[nm_addr];
@@ -357,6 +426,13 @@ module yx_a_menu #(
             frow2 = y1[3:0];
             fcol2 = sx_s[2:0];
             fch2  = stch(sx_s[8:3]);
+        end
+        // F4 key legend line (y=672..687, 58 chars)
+        else if ((y1 >= 672) && (y1 < 688) && (x1 >= 64) && (x1 < 64 + 58*8)) begin
+            text2 = 1'b1;
+            frow2 = y1[3:0];
+            fcol2 = sx_l[2:0];
+            fch2  = legend_ch(sx_l[8:3]);
         end
 
         // selected-row bar (glyph rows only; no variable y arithmetic)

@@ -89,12 +89,12 @@ S_LOAD -> S_DIR -> S_DIRCHK -> S_COPY -> S_MENU -> S_FETCH -> S_PLAY -> S_DRAIN 
 |---|---|
 | 上电 | 读 1 扇区目录（DIR_LBA）→ 解析 → 512 B 从 BRAM 逐字节写入菜单 RAM → MENU |
 | NEXT/PREV | `sel` 在 `0..n-1` 回绕；PLAY 中也只改选择 |
-| ENTER（MENU） | 取条目字段 → 起该段 |
-| ENTER（PLAY） | 切段：丢弃当前请求剩余 → 取新条目 → 等 FIFO 空 + GAP → 起新段 |
+| KEY1 短按（MENU，逻辑 `key_enter`） | 取条目字段 → 起该段 |
+| `key_enter`（PLAY，模块/L2 直接驱动；板上顶层在 PLAY 用 KEY1 短按驱动 `key_play_pause` 暂停） | 切段：丢弃当前请求剩余 → 取新条目 → 等 FIFO 空 + GAP → 起新段 |
 | PLAY/PAUSE | 只拉低 `src_ready`（SD reader 原地停），不复位 sender；恢复后字节连续 |
 | BACK（长按） | 丢弃当前剩余 → 等 FIFO 空 + GAP → 回 MENU |
 | 段尾 | `sw_loop=1` 重播本段；`=0` 回 MENU；都要先等 FIFO 空 + GAP |
-| 空目录 | 停在 MENU，ENTER 无效 |
+| 空目录 | 停在 MENU，`key_enter`（板上 KEY1 短按）无效 |
 
 ### 4.1 硬约束的实现
 
@@ -125,7 +125,7 @@ GATE-APLAYER checks=24 errs=0 fwd=3405 seg_starts=5 gap_min=100058
 ```
 
 其中新增的第 24 条是“菜单 RAM 512 B 拷贝逐字节一致”（`S_COPY` 路径）。
-空目录（`+EMPTY=1`）：`checks=7 errs=0`，`ENTER` 后 20k 拍仍 MENU、零字节。
+空目录（`+EMPTY=1`）：`checks=7 errs=0`，`key_enter` 后 20k 拍仍 MENU、零字节。
 坏 magic（`+BADMAGIC=1`）：`checks=6 errs=0`，进 `S_ERR`、`ready=1`、
 `magic_ok=0`、零段字节、只有目录请求，20k 拍不离开 ERR。
 15 项目录（`+N15=1`）：`checks=7 errs=0`，NEXT 到第 15 项后回 0，
@@ -158,6 +158,7 @@ PREV 从 0 回第 15 项。
 - 选中行高亮条 x=200..1080（红 `F800`）；文字白色，标题浅黄。
 - 名称从目录扇区的 `name[16]` 直接读；菜单侧是独立的双时钟 512×8 RAM
   （写 50 MHz，读 73.3 MHz），不跨域组合读。
+- F4：底部 y=672..687 增加静态按键图例 `KEY0 SHORT=NEXT LONG=PREV  KEY1 SHORT=PLAY/PAUSE LONG=BACK`。
 - 状态栏 MB/s 是**显示用近似值**：2^20 像素窗内字节差 `>>14`（约 14.3 ms 窗），
   不参与任何传输判据。数据取 `tx_pkt_cnt / cr_mode / tx_byte_cnt`；A 侧无丢包
   计数，`D-00` 为占位。
@@ -166,8 +167,10 @@ PREV 从 0 回第 15 项。
 
 - 两路都过 `key_remove_shakes`（2 ms 去抖，产出一拍脉冲），再按计数器判长短：
   释放早于 500 ms = 短按；仍按住 = 长按（`yx_a_key_ctrl`）。
-- 映射：`key_0` 短=下移 / 长=上移；`key_1` 短=MENU 确认、PLAY 暂停/继续；
-  `key_1` 长=返回 MENU。`sw[0]` ON=循环；`sw[1]` ON=强制 DEGRADED（调试）。
+- 板上只有 KEY0/KEY1 两个用户键（KEY2=复位），没有独立 Enter/Play 键：
+  KEY0 短=下移 / 长=上移；KEY1 短=MENU 确认（逻辑 `key_enter`）、PLAY 暂停/继续
+  （逻辑 `key_play_pause`）；KEY1 长=返回 MENU（逻辑 `key_back`）。
+  `sw[0]` ON=循环；`sw[1]` ON=强制 DEGRADED（调试）。
 - 切段在硬件上走“长按返回 → 选段 → 短按播放”，同样经过 100 ms 静默。
 
 ### 6.3 GATE-MENU

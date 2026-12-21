@@ -124,6 +124,7 @@ module tb_a_player;
     wire [27:0] cstart;
     wire [15:0] csectors;
     wire [1:0] cflags;
+    wire [1:0] sflags;
     wire [1:0] err;
     wire drdy, dmagic;
     wire [7:0] mdata;
@@ -146,7 +147,7 @@ module tb_a_player;
         .key_play_pause(kpp), .key_back(kb), .sw_loop(swl),
         .state(state), .sel_idx(sel), .n_entries(nent),
         .paused(paused), .fed_bytes(fed), .cur_start(cstart), .cur_sectors(csectors),
-        .cur_flags(cflags),
+        .cur_flags(cflags), .sel_flags(sflags),
         .err_code(err), .dir_ready(drdy), .dir_magic_ok(dmagic),
         .menu_addr(9'd0), .menu_data(mdata),
         .dir_we(menu_we), .dir_waddr(menu_waddr), .dir_wdata(menu_wdata)
@@ -311,6 +312,8 @@ module tb_a_player;
             // seg0 flags=next -> auto-advance to seg1; seg1 flags=loop+next
             // -> loops seg1 (loop wins); BACK returns to MENU; seg2 once.
             swl = 1'b0;
+            repeat (10) @(posedge clk);
+            chk(sflags === 2'd2, "flags preview: sel0 shows next before play");
             f_saved = seg_starts;
             pulse_enter;                      // sel=0 -> play seg0
             wait_cnt = 0;
@@ -326,6 +329,8 @@ module tb_a_player;
                 "flags next: seg1 request fields");
             chk(sel === 4'd1, "flags next: sel advances to 1");
             chk(cflags === 2'b11, "flags: cur_flags reflects seg1 flags");
+            repeat (10) @(posedge clk);
+            chk(sflags === 2'b11, "flags preview: sel1 shows loop+next");
 
             f_saved = seg_starts;
             wait_cnt = 0;
@@ -347,6 +352,8 @@ module tb_a_player;
 
             pulse_next;                       // sel 1 -> 2
             chk(sel === 4'd2, "flags: select seg2");
+            repeat (10) @(posedge clk);
+            chk(sflags === 2'd0, "flags preview: sel2 shows once");
             f_saved = seg_starts;
             pulse_enter;
             wait_cnt = 0;
@@ -372,7 +379,7 @@ module tb_a_player;
             f0 = fwd_n;
             pulse_enter;
             repeat (20000) @(posedge clk);
-            chk(state === S_MENU, "empty directory: ENTER stays in MENU");
+            chk(state === S_MENU, "empty directory: key_enter stays in MENU");
             chk(fwd_n === f0, "empty directory: no bytes forwarded");
             chk(seg_starts === 1, "empty directory: only the directory request");
         end
@@ -427,7 +434,7 @@ module tb_a_player;
             while ((seg_starts < 4) && (wait_cnt < 30_000_000)) begin
                 @(posedge clk); wait_cnt = wait_cnt + 1;
             end
-            chk(fwd_n === f_saved, "switch: no old bytes forwarded after ENTER");
+            chk(fwd_n === f_saved, "switch: no old bytes forwarded after key_enter");
             wait_cnt = 0;
             while ((seg_fwd < 700) && (wait_cnt < 2_000_000)) begin
                 @(posedge clk); wait_cnt = wait_cnt + 1;

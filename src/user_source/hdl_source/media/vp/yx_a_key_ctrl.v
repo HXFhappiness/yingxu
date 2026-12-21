@@ -5,10 +5,12 @@
 // (release before LONG_CYC) or a long event (still held at LONG_CYC), without
 // using $time (counters only, as required for synthesis).
 //
-// Mapping (physical buttons are active-low):
-//   key_0 short -> key_next    key_0 long -> key_prev
-//   key_1 short -> key1_short  key_1 long -> key_back
-// The top maps key1_short to ENTER in MENU and PLAY/PAUSE in PLAY.
+// Mapping (physical buttons are active-low; the board has only KEY0/KEY1,
+// KEY2 is the reset pin):
+//   KEY0 (key_0) short -> key_next    KEY0 long -> key_prev
+//   KEY1 (key_1) short -> key1_short  KEY1 long -> key_back
+// There is no dedicated Enter/Play button. The top maps KEY1 short to the
+// logical key_enter pulse in MENU and to key_play_pause in PLAY.
 // DIP switches read 0 when ON: sw0 ON -> loop, sw1 ON -> force DEGRADED.
 `timescale 1ns / 1ps
 `default_nettype none
