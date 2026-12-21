@@ -6,12 +6,15 @@
 //      (stretched 2 rows/step exactly like yingxu_font8x16_lite);
 //   2. selected-row bar (sel=1) at four independent points = C_BAR;
 //   3. the status bar hash changes when stat_pkt changes;
-//   4. DE is high for 1280 pixels per active line, HS/VS pulse widths are sane.
+//   4. DE is high for 1280 pixels per active line, HS/VS pulse widths are sane;
+//   5. F2 extended status suffix (state/loop/volume, chars 26..47) matches the
+//      8x16 font bitmap across frames, including a live change of paused/loop/vol.
 `timescale 1ns / 1ps
 
 module tb_a_menu;
     localparam [15:0] C_BG = 16'h0841;
     localparam [15:0] C_BAR= 16'hF800;
+    localparam [15:0] C_TEXT = 16'hFFFF;
     localparam [15:0] C_TITLE=16'hFFE0;
 
     reg clk_pix = 1'b0;
@@ -24,7 +27,10 @@ module tb_a_menu;
 
     reg [3:0]  sel  = 4'd1;
     reg [3:0]  nent = 4'd3;
-    reg [3:0]  state= 4'd4;
+    reg [3:0]  state= 4'd5;       // F2: S_PLAY
+    reg        paused = 1'b0;
+    reg        loop_sw = 1'b1;    // L:ON
+    reg [1:0]  vol_sel = 2'b10;   // V:-12dB
     reg [15:0] pkt  = 16'h1234;
     reg [1:0]  mode = 2'd0;
     reg [31:0] bytes= 32'd0;
@@ -41,6 +47,7 @@ module tb_a_menu;
         .clk_pix(clk_pix), .rst_pix(rst_pix),
         .clk_wr(clk_wr), .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
         .sel(sel), .nent(nent), .state(state),
+        .paused(paused), .loop_sw(loop_sw), .vol_sel(vol_sel),
         .stat_pkt(pkt), .stat_mode(mode), .stat_bytes(bytes), .stat_drop(drop),
         .tft_rgb(tft_rgb), .tft_hs(tft_hs), .tft_vs(tft_vs),
         .tft_de(tft_de), .tft_bl(tft_bl)
@@ -74,6 +81,67 @@ module tb_a_menu;
     wire [7:0]  fbits_y;
     yingxu_font8x16_lite u_font_y (.char_code(8'h59), .row(frow), .row_bits(fbits_y));
 
+    // ---------------- F2 suffix reference (chars 26..47) ----------------
+    reg  [7:0] exp_ch;
+    reg  [3:0] exp_row;
+    wire [7:0] exp_bits;
+    yingxu_font8x16_lite u_font_e (.char_code(exp_ch), .row(exp_row), .row_bits(exp_bits));
+
+    function [7:0] exp_stch;
+        input [5:0] s;
+        reg [31:0] w;
+        reg [1:0]  k;
+        begin
+            w = 32'h4C4F4144;
+            case (state)
+                4'd0:    w = 32'h4C4F4144;   // LOAD
+                4'd1:    w = 32'h44495220;   // DIR
+                4'd2:    w = 32'h43484B20;   // CHK
+                4'd3:    w = 32'h46455443;   // FETC
+                4'd4:    w = 32'h4D454E55;   // MENU
+                4'd5:    w = paused ? 32'h50415553 : 32'h504C4159; // PAUS/PLAY
+                4'd6:    w = 32'h44524E20;   // DRN
+                4'd7:    w = 32'h47415020;   // GAP
+                4'd8:    w = 32'h45525220;   // ERR
+                default: w = 32'h434F5059;   // COPY
+            endcase
+            k = s[1:0];
+            case (s)
+                6'd26: exp_stch = 8'h20;
+                6'd27: exp_stch = 8'h53;
+                6'd28: exp_stch = 8'h54;
+                6'd29: exp_stch = 8'h3A;
+                6'd30: exp_stch = w[31:24];
+                6'd31: exp_stch = w[23:16];
+                6'd32: exp_stch = w[15:8];
+                6'd33: exp_stch = w[7:0];
+                6'd34: exp_stch = 8'h20;
+                6'd35: exp_stch = 8'h4C;
+                6'd36: exp_stch = 8'h3A;
+                6'd37: exp_stch = 8'h4F;
+                6'd38: exp_stch = loop_sw ? 8'h4E : 8'h46;
+                6'd39: exp_stch = loop_sw ? 8'h20 : 8'h46;
+                6'd40: exp_stch = 8'h20;
+                6'd41: exp_stch = 8'h56;
+                6'd42: exp_stch = 8'h3A;
+                6'd43: exp_stch = (vol_sel == 2'd0) ? 8'h30 :
+                                  (vol_sel == 2'd1) ? 8'h2D :
+                                  (vol_sel == 2'd2) ? 8'h2D : 8'h4D;
+                6'd44: exp_stch = (vol_sel == 2'd0) ? 8'h64 :
+                                  (vol_sel == 2'd1) ? 8'h36 :
+                                  (vol_sel == 2'd2) ? 8'h31 : 8'h55;
+                6'd45: exp_stch = (vol_sel == 2'd0) ? 8'h42 :
+                                  (vol_sel == 2'd1) ? 8'h64 :
+                                  (vol_sel == 2'd2) ? 8'h32 : 8'h54;
+                6'd46: exp_stch = (vol_sel == 2'd0) ? 8'h20 :
+                                  (vol_sel == 2'd1) ? 8'h42 :
+                                  (vol_sel == 2'd2) ? 8'h64 : 8'h45;
+                6'd47: exp_stch = (vol_sel == 2'd0 || vol_sel == 2'd1 || vol_sel == 2'd3) ? 8'h20 : 8'h42;
+                default: exp_stch = 8'h20;
+            endcase
+        end
+    endfunction
+
     // ---------------- output sampling (one behind x/y) ----------------
     reg [10:0] px, py;
     reg [15:0] prgb;
@@ -82,6 +150,7 @@ module tb_a_menu;
     integer    de_cnt, hs_cnt, vs_cnt;
     reg [31:0] st_hash;
     reg [31:0] hash_pkt1234;
+    integer    suf_ok, suf_bad;
     integer    frame_seen;
     reg        got_hash0;
     reg        started;
@@ -128,9 +197,23 @@ module tb_a_menu;
                     $display("  BAR-MISMATCH x=%0d y=%0d got=%04h", px, py, prgb);
                 end
             end
-            // status area hash (x 64..271, y 640..655)
+            // status area hash (x 64..271, y 640..655) — existing 26 chars
             if ((py >= 640) && (py < 656) && (px >= 64) && (px < 272))
                 st_hash = {st_hash[30:0], st_hash[31]} ^ {16'd0, prgb};
+            // F2 extended suffix glyph check (x 272..447, 22 chars)
+            if ((py >= 640) && (py < 656) && (px >= 272) && (px < 448)) begin
+                exp_row = py[3:0];
+                exp_ch  = exp_stch(((px - 64) >> 3));
+                #1;
+                if (prgb === (exp_bits[7 - px[2:0]] ? C_TEXT : C_BG))
+                    suf_ok = suf_ok + 1;
+                else begin
+                    suf_bad = suf_bad + 1;
+                    if (suf_bad < 8)
+                        $display("  SUF-MISMATCH x=%0d y=%0d got=%04h exp_ch=%02h bits=%02h",
+                                 px, py, prgb, exp_ch, exp_bits);
+                end
+            end
         end
 
         // raster sanity counters (one active line)
@@ -179,19 +262,27 @@ module tb_a_menu;
         tit_ok = 0; tit_bad = 0; bar_ok = 0; bar_bad = 0;
         de_cnt = 0; hs_cnt = 0; vs_cnt = 0;
         st_hash = 32'd0; frame_seen = 0; got_hash0 = 1'b0; started = 1'b0; hash_pkt1235 = 32'd0;
+        suf_ok = 0; suf_bad = 0;
         $display("=== tb_a_menu: GATE-MENU (sel=1 n=3) ===");
         repeat (5) @(posedge clk_pix);
         rst_pix = 1'b0;
-        // three frames: first with pkt=1234, then 1235, then settle
+        // frames: f0 pkt=1234, f1 pkt=1235; mid-f2 change paused/loop/vol
         wait (frame_seen >= 2);
+        repeat (100) @(posedge clk_pix);
+        state   <= 4'd5;
+        paused  <= 1'b1;      // PLAY -> PAUS
+        loop_sw <= 1'b0;      // L:ON  -> L:OFF
+        vol_sel <= 2'b01;     // V:-12dB -> V:-6dB
+        wait (frame_seen >= 3);
         repeat (100) @(posedge clk_pix);
 
         chk(tit_bad === 0 && tit_ok >= 128, "title 'Y' 8x16 bitmap (>=128 points)");
         chk(bar_ok >= 4 && bar_bad === 0, "highlight bar 4/4 points");
         chk(got_hash0 === 1'b1, "status hash captured");
         chk(hash_pkt1235 !== hash_pkt1234, "status bar changes with packet count");
-        $display("  title_ok=%0d bad=%0d bar_ok=%0d bar_bad=%0d hash0=%08h hash1=%08h",
-                 tit_ok, tit_bad, bar_ok, bar_bad, hash_pkt1234, hash_pkt1235);
+        chk(suf_bad === 0 && suf_ok >= 2 * 22 * 16 * 8, "F2 status suffix glyphs (state/loop/vol)");
+        $display("  title_ok=%0d bad=%0d bar_ok=%0d bar_bad=%0d hash0=%08h hash1=%08h suf_ok=%0d suf_bad=%0d",
+                 tit_ok, tit_bad, bar_ok, bar_bad, hash_pkt1234, hash_pkt1235, suf_ok, suf_bad);
         chk(de_cnt > 0, "DE active in frame");
 
         $display("");
@@ -202,7 +293,7 @@ module tb_a_menu;
     end
 
     initial begin
-        #50_000_000;
+        #100_000_000;
         $display("WATCHDOG frames=%0d", frame_seen);
         $display("=== TB-SUMMARY: FAIL (watchdog) ===");
         $finish;

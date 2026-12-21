@@ -37,6 +37,9 @@ module yx_a_menu #(
     input  wire [3:0]  sel,
     input  wire [3:0]  nent,
     input  wire [3:0]  state,
+    input  wire        paused,       // F2: player paused (S_PLAY)
+    input  wire        loop_sw,      // F2: SW0 logical loop enable
+    input  wire [1:0]  vol_sel,      // F2: logical SW3/SW2 volume level
     input  wire [15:0] stat_pkt,
     input  wire [1:0]  stat_mode,
     input  wire [31:0] stat_bytes,
@@ -65,6 +68,10 @@ module yx_a_menu #(
     reg [15:0] pkt_s1, pkt_s2, drop_s1, drop_s2;
     reg [1:0]  mode_s1, mode_s2;
     reg [31:0] byt_s1, byt_s2;
+    reg [3:0]  state_s1, state_s2;
+    reg        paused_s1, paused_s2;
+    reg        loop_s1, loop_s2;
+    reg [1:0]  vol_s1, vol_s2;
 
     always @(posedge clk_pix) begin
         sel_s1 <= sel;   sel_s2 <= sel_s1;
@@ -72,7 +79,11 @@ module yx_a_menu #(
         pkt_s1 <= stat_pkt;  pkt_s2 <= pkt_s1;
         drop_s1<= stat_drop; drop_s2<= drop_s1;
         mode_s1<= stat_mode; mode_s2<= mode_s1;
-        byt_s1 <= stat_bytes; byt_s2 <= byt_s1;
+        byt_s1 <= stat_bytes; byt_s2<= byt_s1;
+        state_s1 <= state;   state_s2 <= state_s1;
+        paused_s1<= paused;  paused_s2<= paused_s1;
+        loop_s1  <= loop_sw; loop_s2  <= loop_s1;
+        vol_s1   <= vol_sel; vol_s2   <= vol_s1;
     end
 
     reg [19:0] win;
@@ -168,36 +179,108 @@ module yx_a_menu #(
         end
     endfunction
 
+    // F2: extended status line (48 chars):
+    //   0..25  existing "#pppp <MODE> rrMB/S D-dd"
+    //   27..33 "ST:<4-char state>" (PAUS when playing and paused)
+    //   35..39 "L:ON "/"L:OFF" (SW0 loop switch)
+    //   41..47 "V:0dB  /V:-6dB /V:-12dB/V:MUTE " (SW3/SW2 volume)
+    function [31:0] state_word;
+        input [3:0] st;
+        input       pz;
+        reg   [31:0] w;
+        begin
+            case (st)
+                4'd0:    w = 32'h4C4F4144;   // LOAD
+                4'd1:    w = 32'h44495220;   // DIR
+                4'd2:    w = 32'h43484B20;   // CHK
+                4'd3:    w = 32'h46455443;   // FETC
+                4'd4:    w = 32'h4D454E55;   // MENU
+                4'd5:    w = pz ? 32'h50415553 : 32'h504C4159; // PAUS / PLAY
+                4'd6:    w = 32'h44524E20;   // DRN
+                4'd7:    w = 32'h47415020;   // GAP
+                4'd8:    w = 32'h45525220;   // ERR
+                default: w = 32'h434F5059;   // COPY
+            endcase
+            state_word = w;
+        end
+    endfunction
+
+    function [7:0] word_byte;
+        input [31:0] w;
+        input [1:0]  k;
+        begin
+            case (k)
+                2'd0:    word_byte = w[31:24];
+                2'd1:    word_byte = w[23:16];
+                2'd2:    word_byte = w[15:8];
+                default: word_byte = w[7:0];
+            endcase
+        end
+    endfunction
+
     function [7:0] stch;
-        input [4:0] s;
+        input [5:0] s;
         begin
             case (s)
-                5'd0:  stch = 8'h23;
-                5'd1:  stch = hexch(pkt_s2[15:12]);
-                5'd2:  stch = hexch(pkt_s2[11:8]);
-                5'd3:  stch = hexch(pkt_s2[7:4]);
-                5'd4:  stch = hexch(pkt_s2[3:0]);
-                5'd5:  stch = 8'h20;
-                5'd6:  stch = (mode_s2 == 2'd0) ? 8'h43 : ((mode_s2 == 2'd1) ? 8'h44 : 8'h57);
-                5'd7:  stch = (mode_s2 == 2'd0) ? 8'h52 : ((mode_s2 == 2'd1) ? 8'h45 : 8'h41);
-                5'd8:  stch = (mode_s2 == 2'd0) ? 8'h45 : ((mode_s2 == 2'd1) ? 8'h47 : 8'h49);
-                5'd9:  stch = (mode_s2 == 2'd0) ? 8'h44 : ((mode_s2 == 2'd1) ? 8'h52 : 8'h54);
-                5'd10: stch = (mode_s2 == 2'd0) ? 8'h49 : ((mode_s2 == 2'd1) ? 8'h41 : 8'h20);
-                5'd11: stch = (mode_s2 == 2'd0) ? 8'h54 : ((mode_s2 == 2'd1) ? 8'h44 : 8'h20);
-                5'd12: stch = (mode_s2 == 2'd0) ? 8'h20 : ((mode_s2 == 2'd1) ? 8'h45 : 8'h20);
-                5'd13: stch = (mode_s2 == 2'd0) ? 8'h20 : ((mode_s2 == 2'd1) ? 8'h44 : 8'h20);
-                5'd14: stch = 8'h20;
-                5'd15: stch = hexch(rate[7:4]);
-                5'd16: stch = hexch(rate[3:0]);
-                5'd17: stch = 8'h4D;
-                5'd18: stch = 8'h42;
-                5'd19: stch = 8'h2F;
-                5'd20: stch = 8'h53;
-                5'd21: stch = 8'h20;
-                5'd22: stch = 8'h44;
-                5'd23: stch = 8'h2D;
-                5'd24: stch = hexch(drop_s2[7:4]);
-                5'd25: stch = hexch(drop_s2[3:0]);
+                6'd0:  stch = 8'h23;
+                6'd1:  stch = hexch(pkt_s2[15:12]);
+                6'd2:  stch = hexch(pkt_s2[11:8]);
+                6'd3:  stch = hexch(pkt_s2[7:4]);
+                6'd4:  stch = hexch(pkt_s2[3:0]);
+                6'd5:  stch = 8'h20;
+                6'd6:  stch = (mode_s2 == 2'd0) ? 8'h43 : ((mode_s2 == 2'd1) ? 8'h44 : 8'h57);
+                6'd7:  stch = (mode_s2 == 2'd0) ? 8'h52 : ((mode_s2 == 2'd1) ? 8'h45 : 8'h41);
+                6'd8:  stch = (mode_s2 == 2'd0) ? 8'h45 : ((mode_s2 == 2'd1) ? 8'h47 : 8'h49);
+                6'd9:  stch = (mode_s2 == 2'd0) ? 8'h44 : ((mode_s2 == 2'd1) ? 8'h52 : 8'h54);
+                6'd10: stch = (mode_s2 == 2'd0) ? 8'h49 : ((mode_s2 == 2'd1) ? 8'h41 : 8'h20);
+                6'd11: stch = (mode_s2 == 2'd0) ? 8'h54 : ((mode_s2 == 2'd1) ? 8'h44 : 8'h20);
+                6'd12: stch = (mode_s2 == 2'd0) ? 8'h20 : ((mode_s2 == 2'd1) ? 8'h45 : 8'h20);
+                6'd13: stch = (mode_s2 == 2'd0) ? 8'h20 : ((mode_s2 == 2'd1) ? 8'h44 : 8'h20);
+                6'd14: stch = 8'h20;
+                6'd15: stch = hexch(rate[7:4]);
+                6'd16: stch = hexch(rate[3:0]);
+                6'd17: stch = 8'h4D;
+                6'd18: stch = 8'h42;
+                6'd19: stch = 8'h2F;
+                6'd20: stch = 8'h53;
+                6'd21: stch = 8'h20;
+                6'd22: stch = 8'h44;
+                6'd23: stch = 8'h2D;
+                6'd24: stch = hexch(drop_s2[7:4]);
+                6'd25: stch = hexch(drop_s2[3:0]);
+                // F2 extended fields
+                6'd26: stch = 8'h20;
+                6'd27: stch = 8'h53;   // S
+                6'd28: stch = 8'h54;   // T
+                6'd29: stch = 8'h3A;   // :
+                6'd30: stch = word_byte(state_word(state_s2, paused_s2), 2'd0);
+                6'd31: stch = word_byte(state_word(state_s2, paused_s2), 2'd1);
+                6'd32: stch = word_byte(state_word(state_s2, paused_s2), 2'd2);
+                6'd33: stch = word_byte(state_word(state_s2, paused_s2), 2'd3);
+                6'd34: stch = 8'h20;
+                6'd35: stch = 8'h4C;   // L
+                6'd36: stch = 8'h3A;   // :
+                6'd37: stch = 8'h4F;   // O
+                6'd38: stch = loop_s2 ? 8'h4E : 8'h46;          // N / F
+                6'd39: stch = loop_s2 ? 8'h20 : 8'h46;          // ' ' / F
+                6'd40: stch = 8'h20;
+                6'd41: stch = 8'h56;   // V
+                6'd42: stch = 8'h3A;   // :
+                6'd43: stch = (vol_s2 == 2'd0) ? 8'h30 :
+                              (vol_s2 == 2'd1) ? 8'h2D :
+                              (vol_s2 == 2'd2) ? 8'h2D : 8'h4D; // 0 / - / - / M
+                6'd44: stch = (vol_s2 == 2'd0) ? 8'h64 :
+                              (vol_s2 == 2'd1) ? 8'h36 :
+                              (vol_s2 == 2'd2) ? 8'h31 : 8'h55; // d / 6 / 1 / U
+                6'd45: stch = (vol_s2 == 2'd0) ? 8'h42 :
+                              (vol_s2 == 2'd1) ? 8'h64 :
+                              (vol_s2 == 2'd2) ? 8'h32 : 8'h54; // B / d / 2 / T
+                6'd46: stch = (vol_s2 == 2'd0) ? 8'h20 :
+                              (vol_s2 == 2'd1) ? 8'h42 :
+                              (vol_s2 == 2'd2) ? 8'h64 : 8'h45; // ' ' / B / d / E
+                6'd47: stch = (vol_s2 == 2'd0) ? 8'h20 :
+                              (vol_s2 == 2'd1) ? 8'h20 :
+                              (vol_s2 == 2'd2) ? 8'h42 : 8'h20; // ' ' / ' ' / B / ' '
                 default: stch = 8'h20;
             endcase
         end
@@ -247,12 +330,12 @@ module yx_a_menu #(
             fcol2 = sx_n[2:0];
             fch2  = ent_ok ? nm_byte : 8'h20;
         end
-        // status line
-        else if ((y1 >= 640) && (y1 < 656) && (x1 >= 64) && (x1 < 64 + 26*8)) begin
+        // status line (existing 26 chars + F2 state/loop/volume to 48 chars)
+        else if ((y1 >= 640) && (y1 < 656) && (x1 >= 64) && (x1 < 64 + 48*8)) begin
             text2 = 1'b1;
             frow2 = y1[3:0];
             fcol2 = sx_s[2:0];
-            fch2  = stch(sx_s[7:3]);
+            fch2  = stch(sx_s[8:3]);
         end
 
         // selected-row bar (glyph rows only; no variable y arithmetic)
