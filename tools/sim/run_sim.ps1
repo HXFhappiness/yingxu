@@ -50,7 +50,8 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3', 'a_soak', 'a_soak_720', 'a_soak_10', 'a_soak_bad', 'a_soak_3x2', 'a_loop_gapneg',
-                     'a_soak_p1ms', 'a_soak_p20ms', 'a_soak_p100ms', 'a_soak_hdr', 'a_soak_key', 'a_soak_noc')]
+                     'a_soak_p1ms', 'a_soak_p20ms', 'a_soak_p100ms', 'a_soak_hdr', 'a_soak_key', 'a_soak_noc',
+                     'audio_vol')]
     [string]$Entry,
     [switch]$CompileOnly,
     # R8：追加 plusargs（credit 六档用它切 +CR_CAP / +CR_LOSS / +CR_SILENT）
@@ -391,6 +392,17 @@ $Entries['a_menu'] = @{
         'tb\tb_a_menu.v',
         "$VP\yx_a_menu.v",
         "src\user_source\hdl_source\yingxu_font8x16_lite.v"
+    )
+}
+
+# ---- entry 10b: audio_vol (F1 运行时音量单元测试, seconds) ----
+$Entries['audio_vol'] = @{
+    Defines  = @()
+    Golden   = $false
+    PlusArgs = @()
+    Sources  = @(
+        'tb\tb_audio_volume.v',
+        'src\user_source\hdl_source\yingxu_audio_volume.v'
     )
 }
 

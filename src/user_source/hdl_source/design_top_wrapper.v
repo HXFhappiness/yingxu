@@ -17,6 +17,7 @@ module design_top_wrapper (
     input  wire [3:0]                       I_img_index                            ,
     input  wire                             I_game_mode                            ,
     input  wire                             I_music_en                             ,
+    input  wire [1:0]                       I_vol_sel                              ,   // F1: 00=0dB 01=-6dB 10=-12dB 11=mute
     output wire [27:0]                      O_wav_base                             ,
     output wire                             O_wav_restart                          ,
     output wire [1:0]                       O_wav_sstate                          ,   // G6diag
@@ -535,9 +536,26 @@ assign O_bmp_sd_ready = I_music_en ? wav_sd_ready : bmp_sd_ready;
         .wav_active   (wav_active    )
     );
 
+    // F1：音源选择之后统一做运行时音量（0/-6/-12 dB/静音），默认 0 dB 直通。
+    // A_valid 不经过音量模块，48 kHz 节拍与 ACR 不受档位影响。
+    wire [23:0] A_left_src  = I_game_mode ? mix_l_sat : S_audio_left_data;
+    wire [23:0] A_right_src = I_game_mode ? mix_r_sat : S_audio_right_data;
+    wire [23:0] A_left_vol;
+    wire [23:0] A_right_vol;
+
+    yingxu_audio_volume u_audio_vol (
+        .clk   (S_pixel_clk   ),
+        .rst   (S_rst_pix     ),
+        .sel   (I_vol_sel     ),
+        .in_l  (A_left_src    ),
+        .in_r  (A_right_src   ),
+        .out_l (A_left_vol    ),
+        .out_r (A_right_vol   )
+    );
+
     assign A_valid = I_game_mode ? psg_valid : S_audio_valid;
-    assign A_left  = I_game_mode ? mix_l_sat : S_audio_left_data;
-    assign A_right = I_game_mode ? mix_r_sat : S_audio_right_data;
+    assign A_left  = A_left_vol;
+    assign A_right = A_right_vol;
 
     assign O_vq_audio_valid = A_valid;
     assign O_vq_audio_left  = A_left;

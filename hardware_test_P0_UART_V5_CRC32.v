@@ -218,6 +218,8 @@ wire [15:0] wav_dbg_rate_w;     // G6diag
         .I_img_index    (img_index),
         .I_game_mode    (game_mode),
         .I_music_en     (music_on_w & ~cart_busy_w),
+        // F1: SW3/SW2 音量档位（物理 ON=0，取反后 ON=1；都 OFF=0dB 默认）
+        .I_vol_sel      ({~sw[3], ~sw[2]}),
         .O_wav_base     (wav_base_w),
         .O_wav_restart  (wav_restart_w),
         .O_wav_sstate   (wav_dbg_sstate_w),

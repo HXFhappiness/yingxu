@@ -27,6 +27,7 @@ set srcs [list \
     $root/src/user_source/hdl_source/I2S_receiver.v \
     $root/src/user_source/hdl_source/audio_arc_calculate.v \
     $root/src/user_source/hdl_source/design_top_wrapper.v \
+    $root/src/user_source/hdl_source/yingxu_audio_volume.v \
     $root/src/user_source/hdl_source/hdmi_phy_warpper.v \
     $root/src/user_source/hdl_source/key_remove_shakes.v \
     $root/src/user_source/hdl_source/yingxu_font8x16_lite.v \
