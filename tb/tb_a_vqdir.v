@@ -91,6 +91,7 @@ module tb_a_vqdir;
         input [31:0] exp_start;
         input [15:0] exp_cnt;
         input [31:0] exp_len;
+        input [15:0] exp_flags;
         reg [7:0] rb;
         begin
             // name non-zero and printable
@@ -105,6 +106,9 @@ module tb_a_vqdir;
             rd_byte(9'd32 + {idx, 5'b0} + 9'd20, rb); v16[7:0]  = rb;
             rd_byte(9'd32 + {idx, 5'b0} + 9'd21, rb); v16[15:8] = rb;
             chk(v16 === exp_cnt, "entry sector_count = ceil(len/512)");
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd22, rb); v16[7:0]  = rb;
+            rd_byte(9'd32 + {idx, 5'b0} + 9'd23, rb); v16[15:8] = rb;
+            chk(v16 === exp_flags, "entry flags (F3 loop/next)");
             rd_byte(9'd32 + {idx, 5'b0} + 9'd24, rb); v32[7:0]   = rb;
             rd_byte(9'd32 + {idx, 5'b0} + 9'd25, rb); v32[15:8]  = rb;
             rd_byte(9'd32 + {idx, 5'b0} + 9'd26, rb); v32[23:16] = rb;
@@ -140,9 +144,9 @@ module tb_a_vqdir;
         chk(n_entries === 4'd3, "n_entries == 3");
         chk(err_code === 2'd0, "err_code == 0");
 
-        check_entry(4'd0, 32'd3_000_001, 16'd583, 32'd297_989);
-        check_entry(4'd1, 32'd3_000_584, 16'd306, 32'd156_388);
-        check_entry(4'd2, 32'd3_000_890, 16'd80,  32'd40_548);
+        check_entry(4'd0, 32'd3_000_001, 16'd583, 32'd297_989, 16'd1);
+        check_entry(4'd1, 32'd3_000_584, 16'd306, 32'd156_388, 16'd2);
+        check_entry(4'd2, 32'd3_000_890, 16'd80,  32'd40_548,  16'd0);
 
         // ---- full 512 B readback from the BRAM: byte-for-byte ----
         rb_bad = 0;

@@ -7,8 +7,9 @@
 //   2. selected-row bar (sel=1) at four independent points = C_BAR;
 //   3. the status bar hash changes when stat_pkt changes;
 //   4. DE is high for 1280 pixels per active line, HS/VS pulse widths are sane;
-//   5. F2 extended status suffix (state/loop/volume, chars 26..47) matches the
-//      8x16 font bitmap across frames, including a live change of paused/loop/vol.
+//   5. F2/F3 extended status suffix (state/loop/volume/mode, chars 26..54)
+//      matches the 8x16 font bitmap across frames, including a live change of
+//      paused/loop/vol and the effective F3 mode (LOOP -> NEXT).
 `timescale 1ns / 1ps
 
 module tb_a_menu;
@@ -31,6 +32,7 @@ module tb_a_menu;
     reg        paused = 1'b0;
     reg        loop_sw = 1'b1;    // L:ON
     reg [1:0]  vol_sel = 2'b10;   // V:-12dB
+    reg [1:0]  cur_flags = 2'b00; // F3 current entry flags [1:0]
     reg [15:0] pkt  = 16'h1234;
     reg [1:0]  mode = 2'd0;
     reg [31:0] bytes= 32'd0;
@@ -47,7 +49,7 @@ module tb_a_menu;
         .clk_pix(clk_pix), .rst_pix(rst_pix),
         .clk_wr(clk_wr), .wr_en(wr_en), .wr_addr(wr_addr), .wr_data(wr_data),
         .sel(sel), .nent(nent), .state(state),
-        .paused(paused), .loop_sw(loop_sw), .vol_sel(vol_sel),
+        .paused(paused), .loop_sw(loop_sw), .vol_sel(vol_sel), .cur_flags(cur_flags),
         .stat_pkt(pkt), .stat_mode(mode), .stat_bytes(bytes), .stat_drop(drop),
         .tft_rgb(tft_rgb), .tft_hs(tft_hs), .tft_vs(tft_vs),
         .tft_de(tft_de), .tft_bl(tft_bl)
@@ -137,6 +139,25 @@ module tb_a_menu;
                                   (vol_sel == 2'd1) ? 8'h42 :
                                   (vol_sel == 2'd2) ? 8'h64 : 8'h45;
                 6'd47: exp_stch = (vol_sel == 2'd0 || vol_sel == 2'd1 || vol_sel == 2'd3) ? 8'h20 : 8'h42;
+                6'd48: exp_stch = 8'h20;
+                6'd49: exp_stch = 8'h4D;
+                6'd50: exp_stch = 8'h3A;
+                6'd51: exp_stch = ((loop_sw || cur_flags[0]) ? 2'd0 :
+                                  (cur_flags[1] ? 2'd1 : 2'd2)) == 2'd0 ? 8'h4C :
+                                  ((loop_sw || cur_flags[0]) ? 2'd0 :
+                                  (cur_flags[1] ? 2'd1 : 2'd2)) == 2'd1 ? 8'h4E : 8'h4F;
+                6'd52: exp_stch = ((loop_sw || cur_flags[0]) ? 2'd0 :
+                                  (cur_flags[1] ? 2'd1 : 2'd2)) == 2'd0 ? 8'h4F :
+                                  ((loop_sw || cur_flags[0]) ? 2'd0 :
+                                  (cur_flags[1] ? 2'd1 : 2'd2)) == 2'd1 ? 8'h45 : 8'h4E;
+                6'd53: exp_stch = ((loop_sw || cur_flags[0]) ? 2'd0 :
+                                  (cur_flags[1] ? 2'd1 : 2'd2)) == 2'd0 ? 8'h4F :
+                                  ((loop_sw || cur_flags[0]) ? 2'd0 :
+                                  (cur_flags[1] ? 2'd1 : 2'd2)) == 2'd1 ? 8'h58 : 8'h43;
+                6'd54: exp_stch = ((loop_sw || cur_flags[0]) ? 2'd0 :
+                                  (cur_flags[1] ? 2'd1 : 2'd2)) == 2'd0 ? 8'h50 :
+                                  ((loop_sw || cur_flags[0]) ? 2'd0 :
+                                  (cur_flags[1] ? 2'd1 : 2'd2)) == 2'd1 ? 8'h54 : 8'h45;
                 default: exp_stch = 8'h20;
             endcase
         end
@@ -200,8 +221,8 @@ module tb_a_menu;
             // status area hash (x 64..271, y 640..655) — existing 26 chars
             if ((py >= 640) && (py < 656) && (px >= 64) && (px < 272))
                 st_hash = {st_hash[30:0], st_hash[31]} ^ {16'd0, prgb};
-            // F2 extended suffix glyph check (x 272..447, 22 chars)
-            if ((py >= 640) && (py < 656) && (px >= 272) && (px < 448)) begin
+            // F2/F3 extended suffix glyph check (x 272..503, 29 chars)
+            if ((py >= 640) && (py < 656) && (px >= 272) && (px < 504)) begin
                 exp_row = py[3:0];
                 exp_ch  = exp_stch(((px - 64) >> 3));
                 #1;
@@ -273,6 +294,7 @@ module tb_a_menu;
         paused  <= 1'b1;      // PLAY -> PAUS
         loop_sw <= 1'b0;      // L:ON  -> L:OFF
         vol_sel <= 2'b01;     // V:-12dB -> V:-6dB
+        cur_flags <= 2'b10;   // F3: LOOP -> NEXT
         wait (frame_seen >= 3);
         repeat (100) @(posedge clk_pix);
 
@@ -280,7 +302,7 @@ module tb_a_menu;
         chk(bar_ok >= 4 && bar_bad === 0, "highlight bar 4/4 points");
         chk(got_hash0 === 1'b1, "status hash captured");
         chk(hash_pkt1235 !== hash_pkt1234, "status bar changes with packet count");
-        chk(suf_bad === 0 && suf_ok >= 2 * 22 * 16 * 8, "F2 status suffix glyphs (state/loop/vol)");
+        chk(suf_bad === 0 && suf_ok >= 2 * 29 * 16 * 8, "F2/F3 status suffix glyphs (state/loop/vol/mode)");
         $display("  title_ok=%0d bad=%0d bar_ok=%0d bar_bad=%0d hash0=%08h hash1=%08h suf_ok=%0d suf_bad=%0d",
                  tit_ok, tit_bad, bar_ok, bar_bad, hash_pkt1234, hash_pkt1235, suf_ok, suf_bad);
         chk(de_cnt > 0, "DE active in frame");

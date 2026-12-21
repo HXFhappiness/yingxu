@@ -40,6 +40,7 @@ module yx_a_menu #(
     input  wire        paused,       // F2: player paused (S_PLAY)
     input  wire        loop_sw,      // F2: SW0 logical loop enable
     input  wire [1:0]  vol_sel,      // F2: logical SW3/SW2 volume level
+    input  wire [1:0]  cur_flags,    // F3: current entry flags [1:0]
     input  wire [15:0] stat_pkt,
     input  wire [1:0]  stat_mode,
     input  wire [31:0] stat_bytes,
@@ -72,6 +73,7 @@ module yx_a_menu #(
     reg        paused_s1, paused_s2;
     reg        loop_s1, loop_s2;
     reg [1:0]  vol_s1, vol_s2;
+    reg [1:0]  cflg_s1, cflg_s2;
 
     always @(posedge clk_pix) begin
         sel_s1 <= sel;   sel_s2 <= sel_s1;
@@ -84,7 +86,13 @@ module yx_a_menu #(
         paused_s1<= paused;  paused_s2<= paused_s1;
         loop_s1  <= loop_sw; loop_s2  <= loop_s1;
         vol_s1   <= vol_sel; vol_s2   <= vol_s1;
+        cflg_s1  <= cur_flags; cflg_s2 <= cflg_s1;
     end
+
+    // F3: effective end-of-segment mode shown on the status line.
+    // 0=LOOP (SW0 forced or entry flags.bit0), 1=NEXT (flags.bit1), 2=ONCE.
+    wire [1:0] eff_mode = (loop_s2 || cflg_s2[0]) ? 2'd0 :
+                          cflg_s2[1]               ? 2'd1 : 2'd2;
 
     reg [19:0] win;
     reg [7:0]  rate;
@@ -184,6 +192,7 @@ module yx_a_menu #(
     //   27..33 "ST:<4-char state>" (PAUS when playing and paused)
     //   35..39 "L:ON "/"L:OFF" (SW0 loop switch)
     //   41..47 "V:0dB  /V:-6dB /V:-12dB/V:MUTE " (SW3/SW2 volume)
+    //   49..54 "M:LOOP"/"M:NEXT"/"M:ONCE" (F3 effective segment-end mode)
     function [31:0] state_word;
         input [3:0] st;
         input       pz;
@@ -281,6 +290,18 @@ module yx_a_menu #(
                 6'd47: stch = (vol_s2 == 2'd0) ? 8'h20 :
                               (vol_s2 == 2'd1) ? 8'h20 :
                               (vol_s2 == 2'd2) ? 8'h42 : 8'h20; // ' ' / ' ' / B / ' '
+                // F3 effective mode
+                6'd48: stch = 8'h20;
+                6'd49: stch = 8'h4D;   // M
+                6'd50: stch = 8'h3A;   // :
+                6'd51: stch = (eff_mode == 2'd0) ? 8'h4C :
+                              (eff_mode == 2'd1) ? 8'h4E : 8'h4F; // L / N / O
+                6'd52: stch = (eff_mode == 2'd0) ? 8'h4F :
+                              (eff_mode == 2'd1) ? 8'h45 : 8'h4E; // O / E / N
+                6'd53: stch = (eff_mode == 2'd0) ? 8'h4F :
+                              (eff_mode == 2'd1) ? 8'h58 : 8'h43; // O / X / C
+                6'd54: stch = (eff_mode == 2'd0) ? 8'h50 :
+                              (eff_mode == 2'd1) ? 8'h54 : 8'h45; // P / T / E
                 default: stch = 8'h20;
             endcase
         end
@@ -330,8 +351,8 @@ module yx_a_menu #(
             fcol2 = sx_n[2:0];
             fch2  = ent_ok ? nm_byte : 8'h20;
         end
-        // status line (existing 26 chars + F2 state/loop/volume to 48 chars)
-        else if ((y1 >= 640) && (y1 < 656) && (x1 >= 64) && (x1 < 64 + 48*8)) begin
+        // status line (26 legacy + F2 state/loop/volume + F3 mode = 55 chars)
+        else if ((y1 >= 640) && (y1 < 656) && (x1 >= 64) && (x1 < 64 + 55*8)) begin
             text2 = 1'b1;
             frow2 = y1[3:0];
             fcol2 = sx_s[2:0];

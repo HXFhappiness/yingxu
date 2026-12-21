@@ -65,6 +65,7 @@ module yx_a_vq_player #(
     output wire [31:0] fed_bytes,
     output wire [27:0] cur_start,
     output wire [15:0] cur_sectors,
+    output wire [1:0]  cur_flags,      // F3: current entry flags bits [1:0]
     output wire [1:0]  err_code,
     output wire        dir_ready,
     output wire        dir_magic_ok,
@@ -462,9 +463,23 @@ module yx_a_vq_player #(
                         fed <= 32'd0;
                         st  <= S_MENU;
                     end
-                    else if (sw_loop && (cur_cnt_r != 16'd0)) begin
+                    // F3: sw_loop (SW0) forcibly loops the current entry
+                    // (backward compatible). With SW0 off, the entry's
+                    // directory flags decide: bit0 = loop by default,
+                    // bit1 = auto-advance to the next entry (wraps at nent).
+                    else if ((sw_loop || cur_flags_r[0]) && (cur_cnt_r != 16'd0)) begin
                         begin_req(cur_start_r, cur_cnt_r);
                         st <= S_PLAY;
+                    end
+                    else if (cur_flags_r[1] && (nent != 4'd0)) begin
+                        sel           <= (sel + 4'd1 >= nent) ? 4'd0 : (sel + 4'd1);
+                        fetch_switch  <= 1'b0;
+                        fetch_warm    <= 1'b1;
+                        fstep         <= 4'd0;
+                        fshift        <= 96'd0;
+                        fed           <= 32'd0;
+                        paused_r      <= 1'b0;
+                        st            <= S_FETCH;
                     end
                     else begin
                         fed <= 32'd0;
@@ -490,6 +505,7 @@ module yx_a_vq_player #(
     assign fed_bytes   = fed;
     assign cur_start   = cur_start_r;
     assign cur_sectors = cur_cnt_r;
+    assign cur_flags   = cur_flags_r[1:0];
     assign err_code    = d_err;
     assign dir_ready   = d_ready;
     assign dir_magic_ok= d_magic;

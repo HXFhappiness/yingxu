@@ -94,6 +94,7 @@ module yx_a_vq_top #(
     output wire [31:0] pl_fed_bytes,
     output wire [27:0] pl_cur_start,
     output wire [15:0] pl_cur_sectors,
+    output wire [1:0]  pl_cur_flags,
     output wire [1:0]  pl_err,
     output wire        pl_dir_ready,
     output wire        pl_dir_magic_ok,
@@ -282,6 +283,7 @@ module yx_a_vq_top #(
             .fed_bytes      (pl_fed_bytes),
             .cur_start      (pl_cur_start),
             .cur_sectors    (pl_cur_sectors),
+            .cur_flags      (pl_cur_flags),
             .err_code       (pl_err),
             .dir_ready      (pl_dir_ready),
             .dir_magic_ok   (pl_dir_magic_ok),
@@ -308,6 +310,7 @@ module yx_a_vq_top #(
         assign pl_fed_bytes  = 32'd0;
         assign pl_cur_start  = 28'd0;
         assign pl_cur_sectors= 16'd0;
+        assign pl_cur_flags  = 2'd0;
         assign pl_err        = 2'd0;
         assign pl_dir_ready  = 1'b0;
         assign pl_dir_magic_ok = 1'b0;

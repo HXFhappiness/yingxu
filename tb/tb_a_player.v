@@ -12,6 +12,8 @@
 // never enters PLAY, and bad magic lands in S_ERR without hanging.
 //
 // +EMPTY=1 builds an empty directory instead (separate short run).
+// +FLAGS=1 sets F3 entry flags: seg0=next, seg1=loop+next, seg2=once and runs
+// the loop/auto-next checks instead of the legacy flow.
 `timescale 1ns / 1ps
 
 module tb_a_player;
@@ -45,7 +47,7 @@ module tb_a_player;
     endfunction
 
     integer i, s, off;
-    reg empty_dir, bad_magic, n15;
+    reg empty_dir, bad_magic, n15, flags_mode;
 
     task dir_ent;
         input integer idx;
@@ -53,6 +55,7 @@ module tb_a_player;
         input [31:0] start;
         input [15:0] cnt;
         input [31:0] len;
+        input [15:0] flg;
         integer b;
         begin
             for (b = 0; b < 4; b = b + 1)
@@ -63,6 +66,8 @@ module tb_a_player;
             disk[32 + idx * 32 + 19] = start[31:24];
             disk[32 + idx * 32 + 20] = cnt[7:0];
             disk[32 + idx * 32 + 21] = cnt[15:8];
+            disk[32 + idx * 32 + 22] = flg[7:0];
+            disk[32 + idx * 32 + 23] = flg[15:8];
             disk[32 + idx * 32 + 24] = len[7:0];
             disk[32 + idx * 32 + 25] = len[15:8];
             disk[32 + idx * 32 + 26] = len[23:16];
@@ -77,6 +82,8 @@ module tb_a_player;
         if ($test$plusargs("N15")) n15 = 1'b1;
         bad_magic = 1'b0;
         if ($test$plusargs("BADMAGIC")) bad_magic = 1'b1;
+        flags_mode = 1'b0;
+        if ($test$plusargs("FLAGS")) flags_mode = 1'b1;
         for (i = 0; i < 8192; i = i + 1) disk[i] = 8'h00;
         disk[0] = 8'h59; disk[1] = 8'h58; disk[2] = 8'h56; disk[3] = 8'h51;
         disk[4] = 8'd1;
@@ -85,12 +92,14 @@ module tb_a_player;
         if (bad_magic) disk[0] = 8'h58;
         if (n15) begin
             for (s = 0; s < 15; s = s + 1)
-                dir_ent(s, "SEGX", BASE, 16'd0, 32'd0);
+                dir_ent(s, "SEGX", BASE, 16'd0, 32'd0, 16'd0);
         end
         else if (!empty_dir) begin
-            dir_ent(0, "SEG0", BASE + 1, 16'd2, 32'd700);
-            dir_ent(1, "SEG1", BASE + 3, 16'd3, 32'd1500);
-            dir_ent(2, "SEG2", BASE + 6, 16'd6, 32'd2600);
+            dir_ent(0, "SEG0", BASE + 1, 16'd2, 32'd700,
+                    flags_mode ? 16'd2 : 16'd0);   // F3: next
+            dir_ent(1, "SEG1", BASE + 3, 16'd3, 32'd1500,
+                    flags_mode ? 16'd3 : 16'd0);   // F3: loop+next (loop wins)
+            dir_ent(2, "SEG2", BASE + 6, 16'd6, 32'd2600, 16'd0); // once
             for (off = 0; off < 700;  off = off + 1) disk[512 + off] = pat(0, off);
             for (off = 0; off < 1500; off = off + 1) disk[1536 + off] = pat(1, off);
             for (off = 0; off < 2600; off = off + 1) disk[3072 + off] = pat(2, off);
@@ -107,13 +116,14 @@ module tb_a_player;
     wire [27:0] req_sector;
     wire [15:0] req_count;
 
-    reg kn = 0, kp = 0, ke = 0, kpp = 0, swl = 0;
+    reg kn = 0, kp = 0, ke = 0, kpp = 0, kb = 0, swl = 0;
     wire [3:0] state;
     wire [3:0] sel, nent;
     wire paused;
     wire [31:0] fed;
     wire [27:0] cstart;
     wire [15:0] csectors;
+    wire [1:0] cflags;
     wire [1:0] err;
     wire drdy, dmagic;
     wire [7:0] mdata;
@@ -133,9 +143,10 @@ module tb_a_player;
         .out_valid(out_valid), .out_data(out_data),
         .fifo_full(1'b0), .fifo_empty(1'b1),
         .key_next(kn), .key_prev(kp), .key_enter(ke),
-        .key_play_pause(kpp), .key_back(1'b0), .sw_loop(swl),
+        .key_play_pause(kpp), .key_back(kb), .sw_loop(swl),
         .state(state), .sel_idx(sel), .n_entries(nent),
         .paused(paused), .fed_bytes(fed), .cur_start(cstart), .cur_sectors(csectors),
+        .cur_flags(cflags),
         .err_code(err), .dir_ready(drdy), .dir_magic_ok(dmagic),
         .menu_addr(9'd0), .menu_data(mdata),
         .dir_we(menu_we), .dir_waddr(menu_waddr), .dir_wdata(menu_wdata)
@@ -223,6 +234,7 @@ module tb_a_player;
     task pulse_prev;  begin @(posedge clk); kp <= 1; @(posedge clk); kp <= 0; @(posedge clk); end endtask
     task pulse_enter; begin @(posedge clk); ke <= 1; @(posedge clk); ke <= 0; @(posedge clk); end endtask
     task pulse_pp;    begin @(posedge clk); kpp<= 1; @(posedge clk); kpp<= 0; @(posedge clk); end endtask
+    task pulse_back;  begin @(posedge clk); kb <= 1; @(posedge clk); kb <= 0; @(posedge clk); end endtask
 
     integer wait_cnt;
     task wait_menu;
@@ -290,6 +302,68 @@ module tb_a_player;
             $display("");
             $display("GATE-APLAYER checks=%0d errs=%0d(want 0:%s) n15=1",
                      checks, errs, (errs == 0) ? "OK" : "BAD");
+            $display("=== TB-SUMMARY: %s ===", (errs == 0) ? "ALL PASS" : "FAIL");
+            $finish;
+        end
+
+        if (flags_mode) begin
+            // ---- F3: flags next / loop override / once ----
+            // seg0 flags=next -> auto-advance to seg1; seg1 flags=loop+next
+            // -> loops seg1 (loop wins); BACK returns to MENU; seg2 once.
+            swl = 1'b0;
+            f_saved = seg_starts;
+            pulse_enter;                      // sel=0 -> play seg0
+            wait_cnt = 0;
+            while ((seg_starts < f_saved + 2) && (wait_cnt < 30_000_000)) begin
+                @(posedge clk); wait_cnt = wait_cnt + 1;
+            end
+            chk(seg_starts == f_saved + 2, "flags next: seg0 auto-advances to seg1");
+            wait_cnt = 0;
+            while ((seg_fwd == 0) && (wait_cnt < 2_000_000)) begin
+                @(posedge clk); wait_cnt = wait_cnt + 1;
+            end
+            chk(last_sector === BASE + 3 && last_count === 16'd3,
+                "flags next: seg1 request fields");
+            chk(sel === 4'd1, "flags next: sel advances to 1");
+            chk(cflags === 2'b11, "flags: cur_flags reflects seg1 flags");
+
+            f_saved = seg_starts;
+            wait_cnt = 0;
+            while ((seg_starts == f_saved) && (wait_cnt < 30_000_000)) begin
+                @(posedge clk); wait_cnt = wait_cnt + 1;
+            end
+            chk(seg_starts == f_saved + 1, "flags loop: seg1 loops with SW0=0");
+            chk(last_sector === BASE + 3 && last_count === 16'd3,
+                "flags loop: same seg1 replayed");
+            chk(sel === 4'd1, "flags loop: sel stays 1");
+
+            wait_cnt = 0;
+            while (((state != S_PLAY) || (seg_fwd < 100)) && (wait_cnt < 30_000_000)) begin
+                @(posedge clk); wait_cnt = wait_cnt + 1;
+            end
+            pulse_back;
+            wait_menu;
+            chk(state === S_MENU, "flags: BACK returns to MENU after loop");
+
+            pulse_next;                       // sel 1 -> 2
+            chk(sel === 4'd2, "flags: select seg2");
+            f_saved = seg_starts;
+            pulse_enter;
+            wait_cnt = 0;
+            while ((seg_starts == f_saved) && (wait_cnt < 2_000_000)) begin
+                @(posedge clk); wait_cnt = wait_cnt + 1;
+            end
+            wait_menu;
+            chk(seg_starts === f_saved + 1, "flags once: seg2 plays once, no auto-next");
+            chk(state === S_MENU, "flags once: returns to MENU");
+            chk(last_sector === BASE + 6 && last_count === 16'd6,
+                "flags once: seg2 request fields");
+            chk(gap_min >= GAP_CYC, "flags: gap between segments >= GAP_CYC");
+            chk(fwd_err === 0, "flags: forwarded bytes match cartridge image");
+
+            $display("");
+            $display("GATE-APLAYER checks=%0d errs=%0d(want 0:%s) fwd=%0d seg_starts=%0d gap_min=%0d flags=1",
+                     checks, errs, (errs == 0) ? "OK" : "BAD", fwd_n, seg_starts, gap_min);
             $display("=== TB-SUMMARY: %s ===", (errs == 0) ? "ALL PASS" : "FAIL");
             $finish;
         end

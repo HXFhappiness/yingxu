@@ -1001,6 +1001,7 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
     wire        vq_sw_loop, vq_force_deg;
     wire [3:0]  vq_pl_state, vq_pl_sel, vq_pl_nent;
     wire        vq_pl_paused;
+    wire [1:0]  vq_pl_flags;
     wire        vq_menu_we;
     wire [8:0]  vq_menu_waddr;
     wire [7:0]  vq_menu_wdata, vq_menu_rdata;
@@ -1076,6 +1077,7 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
         .pl_fed_bytes (),
         .pl_cur_start (),
         .pl_cur_sectors(),
+        .pl_cur_flags (vq_pl_flags),
         .pl_err       (),
         .pl_dir_ready (),
         .pl_dir_magic_ok(),
@@ -1126,6 +1128,7 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
         .paused   (vq_pl_paused),
         .loop_sw  (vq_sw_loop),
         .vol_sel  ({~sw[3], ~sw[2]}),
+        .cur_flags(vq_pl_flags),
         .stat_pkt (vq_tx_pkt_cnt),
         .stat_mode(vq_cr_mode),
         .stat_bytes(vq_tx_byte_cnt),

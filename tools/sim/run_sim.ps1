@@ -51,7 +51,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('sdctrl_sanity', 'bboard_sys', 'bboard_key', 'eth_rx', 'bboard_sys_eth', 'eth_stress', 'p6_e2e', 'p7_credit', 'a_loop', 'a_loop_small', 'mdio', 'phy_init', 'a_vqdir', 'a_player', 'a_menu', 'a_player_l3', 'a_soak', 'a_soak_720', 'a_soak_10', 'a_soak_bad', 'a_soak_3x2', 'a_loop_gapneg',
                      'a_soak_p1ms', 'a_soak_p20ms', 'a_soak_p100ms', 'a_soak_hdr', 'a_soak_key', 'a_soak_noc',
-                     'audio_vol')]
+                     'audio_vol', 'a_player_flags')]
     [string]$Entry,
     [switch]$CompileOnly,
     # R8：追加 plusargs（credit 六档用它切 +CR_CAP / +CR_LOSS / +CR_SILENT）
@@ -361,7 +361,7 @@ $Entries['phy_init'] = @{
 $Entries['a_vqdir'] = @{
     Defines  = @('YINGXU_SIM')
     Golden   = $false
-    Pre      = 'python -I tools\mk_vqdisk.py -o out\vqdisk_test.img out\vp_720_5f.yxv2 out\vp_720_2f.yxv2 out\vp_320x180_2f.yxv2'
+    Pre      = 'python -I tools\mk_vqdisk.py -o out\vqdisk_test.img --flags loop,next,0 out\vp_720_5f.yxv2 out\vp_720_2f.yxv2 out\vp_320x180_2f.yxv2'
     PlusArgs = @('+DISK=out\vqdisk_test.img')
     Sources  = @(
         'tb\tb_a_vqdir.v',
@@ -381,6 +381,14 @@ $Entries['a_player'] = @{
         "$VP\yx_a_vqdir.v",
         "$BSHM\EG_LOGIC_BRAM.v"
     )
+}
+
+# ---- entry 9b: a_player_flags（F3：目录 flags loop/next 模式，秒级）----
+$Entries['a_player_flags'] = @{
+    Defines  = @('YINGXU_SIM')
+    Golden   = $false
+    PlusArgs = @('+FLAGS=1')
+    Sources  = $Entries['a_player'].Sources
 }
 
 # ---- entry 10: a_menu (P7-f f2, 720p GATE-MENU, seconds) ----
