@@ -34,6 +34,7 @@ set sd  $root/src/5640/sdram_ctrl_4p
 set srcs [list \
     $vp/yx_vp_ixdec.v $vp/yx_vp_ixbuf.v $vp/yx_vp_band.v \
     $vp/yx_b_hdr_parse.v $vp/yx_b_ix_seq_wr.v $vp/yx_b_ix_fetch.v \
+    $vp/yx_b_audio_telem.v \
     $vp/yx_b_scanout.v $vp/yx_b_scanout_play.v $vp/yx_b_eth_rx.v \
     $vp/yx_b_ctrl_rx.v $vp/yx_b_pause_hold.v $vp/yx_b_audio_rx.v $vp/yx_a_afifo.v \
     $vp/yx_b_mdio.v $vp/yx_b_phy_init.v \

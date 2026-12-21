@@ -974,10 +974,12 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
     // G4: ????? LED1/LED3 ??????/CPU ????????????
     // LEDs are active-low on this board, so ~value makes "bit set = lit"
     // G6diag: music-mode LEDs = {watchdog, S_PLAY, fifo_has_data, music_active}
+`ifndef VQ_SEND
     assign led[3:0] = cart_active ? ~cart_score_w[3:0] :
                       music_on_w   ? ~{wav_dbg_wdog_w, (wav_dbg_sstate_w == 2'd1),
                                        (wav_dbg_occ_w != 11'd0), music_on_w} :
                                      {cart_hb_w, diag_rd2_empty, diag_wr2_full, ~sd_seen};
+`endif
     assign beep   = 1'b0;
 
     assign gpio_40pin = 36'd0;
@@ -995,6 +997,11 @@ wire [15:0] t_sprc = music_on_w ? wav_dbg_rate_w : spr_cnt_w;
     wire        vq_cr_timeout;
     wire        vq_phy_cfg_done, vq_phy_cfg_skip;
     wire [15:0] vq_phy_rxcr;
+    // F5: A 板 VQ 构建把 4 个 LED 改为 PHY 配置观测（低有效，1=亮）：
+    //   led[0]=phy_cfg_done   led[1]=phy_cfg_skip
+    //   led[2]=(phy_rxcr != 0xffff，PHY 有响应)   led[3]=清除前 rxcr[3]
+    assign led[3:0] = ~{vq_phy_rxcr[3], (vq_phy_rxcr != 16'hffff),
+                         vq_phy_cfg_skip, vq_phy_cfg_done};
 
     // P7-f f2: keys / DIP, 73.3 MHz pixel PLL, 720p menu
     wire        vq_key_next, vq_key_prev, vq_k1_short, vq_key_back;

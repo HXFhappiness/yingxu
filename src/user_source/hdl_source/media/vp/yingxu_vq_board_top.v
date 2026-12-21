@@ -100,6 +100,14 @@ module yingxu_vq_board_top #(
     //   位定义见下方 LED 逻辑处。极性由参数 LED_ACTIVE_LOW 控制。
     output wire [3:0]  o_led,
 
+    // ---- F5：上板观测（只读音频计数，供板级 UART 遥测）----
+    output wire [15:0] o_audio_underrun,
+    output wire [15:0] o_audio_overrun,
+    output wire [15:0] o_audio_level,
+    output wire [15:0] o_audio_pkt,
+    output wire [15:0] o_audio_bad,
+    output wire [7:0]  o_audio_last_seq,
+
     // ---- HDMI TMDS/DDC 输出（P5；引脚号待 AC601 引脚表，见 timing_b.sdc）----
     //   EMIT_HDMI=0（仿真）：TMDS 恒 0、DDC_SCL 恒 0、DDC_SDA 高阻。
     //   EMIT_HDMI=1（TD）  ：AXIS → 加密核 → hdmi_phy_wrapper → 本组端口。
@@ -154,6 +162,21 @@ module yingxu_vq_board_top #(
     wire        acr_valid_w;
     wire [19:0] acr_cts_w;
     wire [19:0] acr_n_w;
+
+    // F5: audio receive counters (73.33M/125M domains) for UART telemetry
+    wire [15:0] audio_underrun_w, audio_overrun_w;
+    wire [15:0] audio_pkt_w, audio_bad_w;
+    wire [8:0]  audio_level_w;
+    wire [7:0]  audio_last_seq_w;
+
+`ifndef USE_ETH
+    assign audio_underrun_w = 16'd0;
+    assign audio_overrun_w  = 16'd0;
+    assign audio_pkt_w      = 16'd0;
+    assign audio_bad_w      = 16'd0;
+    assign audio_level_w    = 9'd0;
+    assign audio_last_seq_w = 8'd0;
+`endif
 
 `ifndef USE_ETH
     // 默认构建：音频口保持 mute，与改动前逐位一致
@@ -318,6 +341,14 @@ module yingxu_vq_board_top #(
 
     wire [3:0] led_raw = {led_hb, phy_rxcr_w[3], phy_cfg_skip_w, phy_cfg_done_w};
     assign o_led = LED_ACTIVE_LOW ? ~led_raw : led_raw;
+
+    // F5: read-only audio counters to board wrapper UART telemetry
+    assign o_audio_underrun = audio_underrun_w;
+    assign o_audio_overrun  = audio_overrun_w;
+    assign o_audio_level    = {7'd0, audio_level_w};
+    assign o_audio_pkt      = audio_pkt_w;
+    assign o_audio_bad      = audio_bad_w;
+    assign o_audio_last_seq = audio_last_seq_w;
     wire        hdr_book_we;
     wire [13:0] hdr_book_wa;
     wire [15:0] hdr_book_wd;
@@ -513,12 +544,12 @@ module yingxu_vq_board_top #(
         .audio_valid  (audio_valid_w),
         .audio_l      (audio_l_w),
         .audio_r      (audio_r_w),
-        .pkt_cnt      (),
-        .underrun_cnt (),
-        .overrun_cnt  (),
-        .bad_cnt      (),
-        .last_seq     (),
-        .level        ()
+        .pkt_cnt      (audio_pkt_w),
+        .underrun_cnt (audio_underrun_w),
+        .overrun_cnt  (audio_overrun_w),
+        .bad_cnt      (audio_bad_w),
+        .last_seq     (audio_last_seq_w),
+        .level        (audio_level_w)
     );
 
     // ---- P8-d：ACR 生成（48 kHz / N=6144 / f_pixel=73.33M → CTS≈73_333）----

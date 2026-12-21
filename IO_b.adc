@@ -50,6 +50,9 @@ set_pin_assignment	{ eth_rst_n }	{ LOCATION = C15; IOSTANDARD = LVCMOS33; DRIVES
 set_pin_assignment	{ eth_mdc }	{ LOCATION = C16; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = PULLUP; }
 set_pin_assignment	{ eth_mdio }	{ LOCATION = D14; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = PULLUP; }
 
+# ---- F5：板级 UART 遥测 TX（B 板音频计数上报；AC201 载板与 A 板同脚 P2）----
+set_pin_assignment	{ uart_tx }	{ LOCATION = P2; IOSTANDARD = LVCMOS33; DRIVESTRENGTH = 8; PULLTYPE = NONE; }
+
 # ---- 板级状态指示灯（AC201 用户 LED0..3 → M12/R16/R15/T15）----
 #   位定义：led[0]=phy_cfg_done   led[1]=phy_cfg_skip
 #           led[2]=rxcr_r[3]（MDIO 清除前的 RGMII RX 延时使能位）

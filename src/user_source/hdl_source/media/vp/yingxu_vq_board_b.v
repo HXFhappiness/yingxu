@@ -42,7 +42,9 @@ module yingxu_vq_board_b #(
     // 板级状态指示灯（AC201 用户 LED：LED0..3 = M12/R16/R15/T15）
     //   [0] phy_cfg_done  [1] phy_cfg_skip  [2] rxcr_r[3]（清除前值）  [3] clk100 心跳
     //   极性由 yingxu_vq_board_top 的 LED_ACTIVE_LOW 参数控制。
-    output wire [3:0] led
+    output wire [3:0] led,
+    // F5: 音频接收计数 UART 遥测（AC201 载板 P2，与 A 板 UART TX 同脚）
+    output wire       uart_tx
 );
 
 `ifndef USE_ETH
@@ -106,6 +108,13 @@ module yingxu_vq_board_b #(
         .tmds_clk_p    (tmds_clk_p),
         // 板级状态灯（PHY 配置三位 + 心跳）
         .o_led         (led),
+        // F5: 只读音频计数 → 板级 UART 遥测
+        .o_audio_underrun (audio_underrun_w),
+        .o_audio_overrun  (audio_overrun_w),
+        .o_audio_level    (audio_level_w),
+        .o_audio_pkt      (audio_pkt_w),
+        .o_audio_bad      (audio_bad_w),
+        .o_audio_last_seq (audio_last_seq_w),
         // DDC 不引出（见端口注释）：顶层内部悬空，与 A 板 design_top_wrapper 同做法
         .tmds_ddc_scl  (),
         .tmds_ddc_sda  (),
@@ -119,6 +128,24 @@ module yingxu_vq_board_b #(
         .DRAM_WE_N     (),
         .DRAM_DQM      (),
         .DRAM_CLK      ()
+    );
+
+    // F5: periodic UART telemetry of audio receive counters. 52-byte line,
+    // 115200 8N1, every ~0.2 s @ 50 MHz ref_clk. Read-only observation path.
+    wire [15:0] audio_underrun_w, audio_overrun_w;
+    wire [15:0] audio_level_w, audio_pkt_w, audio_bad_w;
+    wire [7:0]  audio_last_seq_w;
+
+    yx_b_audio_telem u_audio_telem (
+        .clk          (ref_clk),
+        .rst_n        (rst_n),
+        .underrun_cnt (audio_underrun_w),
+        .overrun_cnt  (audio_overrun_w),
+        .level        (audio_level_w[8:0]),
+        .pkt_cnt      (audio_pkt_w),
+        .bad_cnt      (audio_bad_w),
+        .last_seq     (audio_last_seq_w),
+        .uart_tx      (uart_tx)
     );
 
 endmodule
